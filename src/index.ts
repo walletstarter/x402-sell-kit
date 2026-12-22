@@ -30,8 +30,8 @@ import { ALLOW_HEADERS, ALLOW_METHODS, allowedOrigins, allowOrigin, EXPOSE_HEADE
 import { DEFAULT_MMNM_ORIGIN, FEE_TO, type FeeTerms, feeTerms, isFeeRead, KIT_VERSION, register } from './fee';
 import { countSale, readCount, salesSince } from './sales';
 import { atomic, topicPrice, topicPriceParam, usdcString } from './price';
-import { addressRecord, CONFIG_KEY, loadRecord, MADE_PREFIX, openKey, OWN_KEY, parseOwnWallets, readRecord, savedOwnWallets, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
-import { isRefillRead, loadState, machineConfig, machineStatus, parseTopics, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
+import { addressRecord, CONFIG_KEY, GROW_KEY, loadRecord, MADE_PREFIX, openKey, OWN_KEY, parseOwnWallets, readRecord, savedGrowMax, savedOwnWallets, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
+import { GROW_MAX_LIMIT, GROW_MIN_SALES, isRefillRead, loadState, machineConfig, machineStatus, parseTopics, pruneGrown, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
 import { signedRecipient } from './pay';
 import { setupPage } from './setup-page';
 import { CAP_UNITS, CHAINS, newKey, toHex } from './wallet';
@@ -62,6 +62,7 @@ interface Env {
   REFRESH_HOURS?: string; // a sold topic is refreshed at most this often (default 24)
   REFILL_ONE_IN?: string; // one sale in this many goes to the machine wallet while it is low (default 4; "0" = never)
   REFILL_BELOW_USDC?: string; // refills stop once the wallet would hold more than this (default and most: 0.50)
+  GROW_MAX_TOPICS?: string; // v3.3: how many topics the machine may add by itself once sales paid for them (default 3, at most 12, "0" = never); the setup page's number wins
   RPC_URL?: string; // where the wallet's USDC balance is read (default: public RPCs, asked in turn)
   MMNM_TOKEN?: string; // secret; leave unset. Only a kit run by makememoneynomistakes.ai itself has one: its routes come from that site's owner route.
 }
@@ -210,15 +211,20 @@ async function machineOf(env: Env): Promise<{ address: string } | null> {
 }
 
 /**
- * The machine's settings. Topics saved on the setup page win over the MACHINE_TOPICS variable (read at
- * most once a minute per isolate). If the saved topics cannot be read this throws: nobody falls back
- * to the variable's list by accident.
+ * The machine's settings. Topics saved on the setup page win over the MACHINE_TOPICS variable, and so
+ * does the number of topics it may add by itself (v3.3) over GROW_MAX_TOPICS (both read at most once
+ * a minute per isolate). If what was saved cannot be read this throws: nobody falls back to the
+ * variable's list or number by accident.
  */
-let knownTopics: { at: number; text: string | null } | null = null;
+let knownTopics: { at: number; text: string | null; grow: number | null } | null = null;
 async function machineCfg(env: Env) {
   const now = Date.now();
-  if (!knownTopics || now - knownTopics.at > 60_000) knownTopics = { at: now, text: await savedTopics(env.BUNDLES) };
-  return machineConfig(knownTopics.text !== null ? { ...env, MACHINE_TOPICS: knownTopics.text } : env);
+  if (!knownTopics || now - knownTopics.at > 60_000) knownTopics = { at: now, text: await savedTopics(env.BUNDLES), grow: await savedGrowMax(env.BUNDLES, GROW_MAX_LIMIT) };
+  return machineConfig({
+    ...env,
+    ...(knownTopics.text !== null ? { MACHINE_TOPICS: knownTopics.text } : {}),
+    ...(knownTopics.grow !== null ? { GROW_MAX_TOPICS: String(knownTopics.grow) } : {}),
+  });
 }
 
 /**
@@ -480,11 +486,13 @@ app.get('/machine/setup/state', async (c) => {
   let stored: Awaited<ReturnType<typeof readRecord>>;
   let cfg: Awaited<ReturnType<typeof machineCfg>>;
   let saved: string | null;
+  let state: Awaited<ReturnType<typeof loadState>>;
   try {
     stored = await readRecord(env.BUNDLES);
     knownTopics = null; // this page always shows what is stored now
     cfg = await machineCfg(env);
     saved = await savedTopics(env.BUNDLES);
+    state = await loadState(env.BUNDLES);
   } catch {
     return c.json({ error: 'This kit\'s storage could not be read just now. Try again.' }, 503);
   }
@@ -530,7 +538,17 @@ app.get('/machine/setup/state', async (c) => {
     topics: cfg.topics,
     topics_from: saved !== null ? 'setup' : env.MACHINE_TOPICS ? 'variable' : null,
     uses: USES,
-    status: wallet && chain ? machineStatus(await loadState(env.BUNDLES), cfg, wallet.address, chain) : null,
+    // v3.3, grow when paid: the number it may add (and the most that can be), the topics it added, and why it did or did not last time.
+    growth: {
+      may_add: cfg.growMax,
+      most: GROW_MAX_LIMIT,
+      after_sales: GROW_MIN_SALES,
+      after_usdc: usdcString(cfg.perRun),
+      added: await Promise.all(state.grown.map(async (g) => ({ topic: g.topic, use: g.use, match: g.match, paid_for_by: g.parent, at: g.at, sold: (await readCount(env.BUNDLES, g.topic)).count }))),
+      looked_at: state.grew_at,
+      note: state.grow_note,
+    },
+    status: wallet && chain ? machineStatus(state, cfg, wallet.address, chain) : null,
   });
 });
 
@@ -615,6 +633,38 @@ app.put('/machine/setup/own', async (c) => {
   else await c.env.BUNDLES.delete(OWN_KEY);
   knownOwn = null;
   return c.json({ wallets });
+});
+
+// How many topics the machine may add by itself (v3.3, grow when paid): 0 turns growing off. What it
+// already added stays, and is still refreshed only when its own sales paid for that.
+app.put('/machine/setup/grow', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const body: unknown = await c.req.json().catch(() => null);
+  const max = typeof body === 'object' && body !== null ? (body as Record<string, unknown>).max : null;
+  if (typeof max !== 'number' || !Number.isInteger(max) || max < 0 || max > GROW_MAX_LIMIT) return c.json({ error: `send {"max": 0 to ${GROW_MAX_LIMIT}}: how many topics the machine may add by itself; 0 turns growing off` }, 400);
+  await c.env.BUNDLES.put(GROW_KEY, JSON.stringify({ v: 1, max, saved_at: new Date().toISOString() }));
+  knownTopics = null;
+  return c.json({ may_add: max });
+});
+
+// Removes a topic the machine added by itself (v3.3): it is forgotten, never added again, and its
+// bundle is taken off sale. Only topics the machine added: yours are edited in the list above them.
+// The count of what it sold stays. A check, not a lock: do not press it while a run is under way.
+app.post('/machine/setup/prune', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const body: unknown = await c.req.json().catch(() => null);
+  const topic = typeof body === 'object' && body !== null ? (body as Record<string, unknown>).topic : null;
+  if (typeof topic !== 'string' || !TOPIC.test(topic)) return c.json({ error: 'send {"topic": "<the name of a topic the machine added>"}' }, 400);
+  const state = await loadState(c.env.BUNDLES);
+  if (!pruneGrown(state, topic)) return c.json({ error: `The machine did not add a topic named ${topic}. Topics of your own are removed in the list of what it builds.` }, 404);
+  await c.env.BUNDLES.put(STATE_KEY, JSON.stringify(state));
+  // Its bundle goes off sale too, unless something of yours is stored under that name.
+  const have = await c.env.BUNDLES.getWithMetadata<BundleMeta & { machine?: boolean }>(topic);
+  const off_sale = have.value !== null && have.metadata?.machine === true;
+  if (off_sale) await c.env.BUNDLES.delete(topic);
+  return c.json({ removed: topic, off_sale });
 });
 
 // One run now, by the same rules as the hourly one (it builds only what is due). A run that started

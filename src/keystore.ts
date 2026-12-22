@@ -17,6 +17,8 @@ export const MADE_PREFIX = 'machine:wallet:made:';
 export const CONFIG_KEY = 'machine:config';
 /** Your own paying wallets, saved on the setup page (v3.2): their reads are never counted as sales, and the machine never pays them. Added to the OWN_WALLETS variable. */
 export const OWN_KEY = 'machine:own-wallets';
+/** How many topics the machine may add by itself, as chosen on the setup page (v3.3). It wins over the GROW_MAX_TOPICS variable. */
+export const GROW_KEY = 'machine:grow';
 
 export interface WalletRecord {
   v: 1;
@@ -187,6 +189,16 @@ export async function readRecord(store: KeyStore): Promise<{ record: WalletRecor
 export async function savedTopics(store: KeyStore): Promise<string | null> {
   const v = await store.get(CONFIG_KEY, 'json');
   return isObj(v) && v.v === 1 && typeof v.topics === 'string' && v.topics.length <= 4000 ? v.topics : null;
+}
+
+/**
+ * How many topics the machine may add by itself, as saved on the setup page (v3.3): 0 to `limit`, or
+ * null when nothing was saved there. A read error is thrown, like savedTopics: a run must not grow by
+ * the variable's number because the saved one could not be read.
+ */
+export async function savedGrowMax(store: KeyStore, limit: number): Promise<number | null> {
+  const v = await store.get(GROW_KEY, 'json');
+  return isObj(v) && v.v === 1 && typeof v.max === 'number' && Number.isInteger(v.max) && v.max >= 0 && v.max <= limit ? v.max : null;
 }
 
 /** What the setup page takes as your own paying wallets: up to 10 addresses, comma- or space-separated. Null when one of them is not an address. */

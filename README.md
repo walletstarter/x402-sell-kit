@@ -10,7 +10,9 @@ already does (for example an Open Commerce Pathways session, each payment signed
 wallet), turns them into something worth reading, and uploads the result. **New in v3 (2026-12-21),
 optional: give it its own small wallet and it assembles, refreshes and refills by itself (step 9).** Every buyer read after
 that is income at no extra input cost. **v3.2 (2026-12-22): fewer things to set up, and the one read in
-20 below is the only thing makememoneynomistakes.ai is paid** ("What changed in v3.2", at the end). makememoneynomistakes.ai never sees your secrets and never
+20 below is the only thing makememoneynomistakes.ai is paid** ("What changed in v3.2", at the end).
+**v3.3 (2026-12-22): grow when paid.** Once a topic's sales have paid for it, the machine adds one more
+topic by itself (step 9, "Grow when paid"). makememoneynomistakes.ai never sees your secrets and never
 holds your money. **Sell kit v2 (2026-11-02) pays it a 5% fee: one bundle read in every 20 goes to
 its address instead of yours**, at the same cost to the buyer, with the same single signature per
 read; wallets grandfathered before that date pay nothing ("The fee", below). In return your wallet
@@ -294,6 +296,40 @@ The rules that keep it from costing you, none of them a setting you can loosen p
 - **It never writes over a bundle you uploaded yourself.** A machine topic needs a name of its own.
   To hand an existing topic to the machine, take your bundle off sale first (step 8): the route and
   its sales count carry on.
+- **It adds a topic only after sales paid for one** (v3.3, next section), one at a time, and no more
+  than you allow.
+
+### Grow when paid (v3.3)
+
+A machine that only refreshes what you named stays the size you made it. From v3.3 it can grow on what
+it sells, and only on that:
+
+- **When.** A topic that sold at least 3 times since it last paid for a new one, for at least what one
+  run may spend (`MAX_RUN_USDC`, 0.10: five sales at 0.02, ten at 0.01), has earned one new topic.
+- **What.** The machine reads the routes list for that topic's use (free, as always). Among the routes
+  it may call that no topic of this kit in that use takes yet, it finds the word in their paths whose
+  routes the directory reports the most payers for over the last 30 days: something agents already
+  pay for. (Those counts are what sellers' facilitators report: a hint, not proof.) Ties go to the
+  word more sellers share, then the one on more routes. The new topic is named after the use and the
+  word (`market-data-funding`) and asks for that word; a word found on one route only takes that
+  route's own name (`market-data-kalshi-scanner`). It is built in the same run from the same wallet,
+  under every limit above, and never takes a route another topic's words already take.
+- **How fast.** It looks at most once a day, and the next addition waits until the last one has sold
+  (or for two weeks). So it grows as fast as buyers confirm it, and stops when they do not.
+- **How far.** Three additions unless you say otherwise: the setup page's section 5 takes any number
+  from 0 (off) to 12, and `GROW_MAX_TOPICS` in `wrangler.toml` is the same setting for a terminal kit.
+  Twenty topics in all, yours and its own.
+- **Yours to undo.** The setup page lists what it added, with the topic whose sales paid for it, and
+  a Remove button: the machine forgets that topic, never adds it or anything with its word again, and
+  its bundle goes off sale.
+- **Listing.** A topic it added reaches the x402 Bazaar like any other, after its first sale: pay that
+  one read from your second wallet (step 5), or wait for a buyer who found it in your kit's own list.
+  The machine never pays for its own listing.
+
+An added topic costs what any first build costs (at most one run, from what is in the wallet, which
+sales refill) and is refreshed only after its own sales covered its build. One that never sells costs
+nothing more. Nothing here promises that a new topic sells: it resells answers agents already pay
+the seller for, and whether they pay you for them is up to them.
 
 What it pays makememoneynomistakes.ai: nothing besides the fee on sales above. Since v3.2 its routes
 answer, and the market context a bundle carries, are free for kits (24 answers a day for each kit),
@@ -318,6 +354,8 @@ box says what is still missing, and (v3.2) whether Coinbase accepted your CDP ke
 4. It runs at 23 minutes past each hour. "Run once now" does one run on the spot, by the same rules.
 5. **Get a topic listed** (v3.2): save the address of the wallet you will pay listings from, then
    follow the page's link to the listing page (step 5 above). That wallet's payments never count as sales.
+6. **Grow when paid** (v3.3): section 5 of the page says how many topics the machine may add by
+   itself (three unless you change it, 0 for none) and lists the ones it added.
 
 Know three things first. `SETUP_TOKEN` is not the upload token: the upload token, the one your
 agent holds, opens nothing on that page. Whoever does have `SETUP_TOKEN` can do everything on it,
@@ -365,6 +403,21 @@ What to know before you rely on it:
 - The answers it sells are passed on as received from the sellers it paid. Selling them on is your
   call and your responsibility, exactly as with a bundle you upload yourself.
 - Nothing here promises a sale. A machine nobody pays simply stops after its first build.
+
+## What changed in v3.3 (2026-12-22)
+
+- **Grow when paid** (step 9): once one topic's sales since it last grew brought in at least one
+  run's limit, in 3 sales or more, the machine adds one topic of its own in the same use (the word
+  the directory reports the most payers for, on routes the kit does not sell yet) and builds it in
+  that run. One look a day, one unsold addition at a time, three additions unless you change the
+  number (0 to 12) on the setup page or in `GROW_MAX_TOPICS`.
+- New on the setup page: section 5, with that number, the topics it added and a Remove button for
+  each. New routes behind `SETUP_TOKEN`: `PUT /machine/setup/grow`, `POST /machine/setup/prune`.
+- `GET /machine` lists added topics with `added_by_sales_of`, and a `growth` block: how many it may
+  add, how many it has, when it last looked and why it did or did not add one.
+- Nothing else changed: the 1 USDC cap, the run and source limits, refresh-only-when-paid, who it
+  pays, and the one read in 20 are as in v3.2. A kit upgraded from v3.2 starts growing by the same
+  rule; set the number to 0 if you want it as it was.
 
 ## What changed in v3.2 (2026-12-22)
 

@@ -1,4 +1,4 @@
-// Sell kit v3.1 (v3.2: the CDP key is tried, and your own paying wallets are saved here): GET /machine/setup,
+// Sell kit v3.1 (v3.2: the CDP key is tried, and your own paying wallets are saved here; v3.3: how far it may grow): GET /machine/setup,
 // the machine's setup page (README, step 9). Served by YOUR Worker
 // to YOUR browser: the setup token you type goes from this page to this Worker and nowhere else. No
 // outside script, font or image; the script runs under a one-time nonce. Everything it shows comes
@@ -114,7 +114,7 @@ function show(s){
   var body=$('built');body.textContent='';
   var ts=s.status&&s.status.topics||[];
   for(var i=0;i<ts.length;i++){
-    var tr=el('tr');tr.appendChild(el('td',ts[i].topic));tr.appendChild(el('td',ts[i].built_at?when(ts[i].built_at):'not built yet'));tr.appendChild(el('td',ts[i].sources));tr.appendChild(el('td',ts[i].to_cover_usdc===null?'':ts[i].to_cover_usdc+' USDC'));
+    var tr=el('tr');tr.appendChild(el('td',ts[i].topic+(ts[i].added_by_sales_of?' (added)':'')));tr.appendChild(el('td',ts[i].built_at?when(ts[i].built_at):'not built yet'));tr.appendChild(el('td',ts[i].sources));tr.appendChild(el('td',ts[i].to_cover_usdc===null?'':ts[i].to_cover_usdc+' USDC'));
     body.appendChild(tr);
   }
   $('run').hidden=!w;
@@ -122,6 +122,31 @@ function show(s){
   var named=s.own_wallets_named||[];
   if(named.length){$('ownnamed').textContent='Also named in the OWN_WALLETS variable: '+named.join(', ');$('ownnamed').hidden=false}else{$('ownnamed').hidden=true}
   $('list').hidden=!w;
+  var g=s.growth||{};
+  var sel=$('growmax');sel.textContent='';
+  for(var k=0;k<=(g.most||0);k++){var go=el('option',k===0?'0 (off)':String(k));go.value=String(k);sel.appendChild(go)}
+  sel.value=String(g.may_add||0);
+  $('growusdc').textContent=g.after_usdc||'';$('growsales').textContent=g.after_sales||'';
+  $('grownote').textContent=g.note?'Last time: '+g.note+'.':'It has not looked for a new topic yet.';
+  var gb=$('grown');gb.textContent='';var ga=g.added||[];
+  for(var j=0;j<ga.length;j++)gb.appendChild(grownRow(ga[j]));
+  $('growntable').hidden=!ga.length;
+  $('grow').hidden=!w;
+}
+function grownRow(t){
+  var tr=el('tr');tr.appendChild(el('td',t.topic));tr.appendChild(el('td',t.paid_for_by));tr.appendChild(el('td',t.sold));
+  var td=el('td');var b=el('button','Remove');b.type='button';b.addEventListener('click',function(){prune(t.topic)});td.appendChild(b);tr.appendChild(td);
+  return tr;
+}
+function prune(topic){
+  if(busy)return;
+  if(!window.confirm('Remove '+topic+'? The machine forgets it, never adds it again, and its bundle goes off sale.'))return;
+  lock(true);say('Removing...');
+  call('POST','/machine/setup/prune',{topic:topic}).then(function(r){
+    lock(false);
+    if(r.status!==200){say(r.json.error||'Not removed ('+r.status+').',true);return}
+    load().then(function(){say('Removed '+topic+'.')});
+  }).catch(function(){lock(false);say('This kit could not be reached.',true)});
 }
 function load(){
   lock(true);say('Reading...');
@@ -171,6 +196,15 @@ $('ownsave').addEventListener('click',function(){
     var saved=r.json.wallets||[];
     $('own').value=saved.join(', ');
     say(saved.length?'Saved. Payments from it will not count as sales.':'Cleared.');
+  }).catch(function(){lock(false);say('This kit could not be reached.',true)});
+});
+$('growsave').addEventListener('click',function(){
+  if(busy)return;lock(true);say('Saving...');
+  call('PUT','/machine/setup/grow',{max:Number($('growmax').value)}).then(function(r){
+    lock(false);
+    if(r.status!==200){say(r.json.error||'Not saved ('+r.status+').',true);return}
+    var n=r.json.may_add;
+    load().then(function(){say(n?'Saved. It may add '+n+' topic'+(n===1?'':'s')+' by itself, each only after sales paid for it.':'Saved. It adds no topic by itself.')});
   }).catch(function(){lock(false);say('This kit could not be reached.',true)});
 });
 $('runnow').addEventListener('click',function(){
@@ -265,6 +299,15 @@ export function setupPage(nonce: string): string {
 <p class="dim" id="ownnamed" hidden></p>
 <div class="row"><button id="ownsave" type="button">Save this wallet</button></div>
 <p><a id="listlink" rel="noopener">Open the listing page</a> <span class="dim">(on a phone, inside your wallet app's own browser).</span></p>
+</section>
+
+<section id="grow" hidden>
+<h2>5. Grow when paid</h2>
+<p>Once one topic's sales since it last grew have brought in at least <span id="growusdc"></span> USDC, in <span id="growsales"></span> sales or more, the machine adds one topic of its own in the same use: the routes there that agents already pay for most, and that this kit does not sell yet. One at a time: the next waits until the last one it added has sold. It is built from the same wallet, under the same limits.</p>
+<div class="row"><label for="growmax">It may add</label><select id="growmax"></select><span>topics by itself</span><button id="growsave" type="button">Save</button></div>
+<p class="dim" id="grownote"></p>
+<table id="growntable" hidden><thead><tr><th>Added</th><th>Paid for by</th><th>Sold</th><th></th></tr></thead><tbody id="grown"></tbody></table>
+<p class="dim">A topic it added reaches the x402 Bazaar like any other, after its first sale (step 4). Nothing here promises one.</p>
 </section>
 </main>
 <script nonce="${nonce}">${SCRIPT}</script>

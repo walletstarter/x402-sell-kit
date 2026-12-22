@@ -17,6 +17,13 @@
 // Since v3.2 it never pays makememoneynomistakes.ai: its routes answer, and the market context a
 // bundle carries, are free for kits (asked with `kit=<version>`). The one sale in twenty (src/fee.ts)
 // is the only thing that site is paid.
+//
+// v3.3, grow when paid: once a topic's own sales since it last grew have brought in at least what one
+// run may spend (and at least GROW_MIN_SALES of them), the machine adds one topic of its own in the
+// same use: the word, among the LEGIT routes it may call and does not sell yet, whose routes the
+// directory reports the most payers for. One look a day, one unsold addition at a time,
+// GROW_MAX_TOPICS additions at most ("0" = never). An added topic is built and refreshed by the same
+// rules as yours, from the same wallet, under the same $1 cap.
 // No Hono and no x402 package here, so it can be tested alone.
 
 import { buy, type BuyDeps, type Listing } from './pay';
@@ -41,6 +48,17 @@ export const MAX_FIRST_FAILS = 3;
 export const ROUTES_FRESH_HOURS = 24;
 /** One run at a time: a run that started less than this long ago, by the clock or by the setup page, makes the next one stand down. */
 export const RUN_GAP_MS = 60_000;
+/** Growing (v3.3). A topic has earned a new one after at least this many sales since it last grew, worth at least one run's limit. */
+export const GROW_MIN_SALES = 3;
+/** The machine looks for a new topic at most this often. */
+export const GROW_GAP_HOURS = 24;
+/** A topic it added that has not sold yet holds the next one back for this long, then no longer. */
+export const GROW_PATIENCE_DAYS = 14;
+/** The most topics it may ever add by itself (GROW_MAX_TOPICS, default 3, at most 12; "0" = never). */
+export const GROW_MAX_DEFAULT = 3;
+export const GROW_MAX_LIMIT = 12;
+/** Topics in all, yours and its own. */
+export const MAX_TOPICS = 20;
 const ROUTES_TTL_SECONDS = 7 * 24 * 3600;
 const PER_SOURCE_CHARS = 24_000;
 const MAX_BUNDLE_BYTES = 100_000;
@@ -74,6 +92,8 @@ export interface MachineConfig {
   refillOneIn: number;
   /** Refills stop once the wallet would hold more than this (REFILL_BELOW_USDC, default 0.50, at most 0.50). */
   refillBelow: bigint;
+  /** How many topics the machine may add by itself once sales paid for them (GROW_MAX_TOPICS, default 3, at most 12; 0 = never). */
+  growMax: number;
 }
 
 export interface MachineVars {
@@ -84,6 +104,7 @@ export interface MachineVars {
   REFRESH_HOURS?: string;
   REFILL_ONE_IN?: string;
   REFILL_BELOW_USDC?: string;
+  GROW_MAX_TOPICS?: string;
 }
 
 const int = (v: string | undefined, fallback: number, min: number, max: number): number => {
@@ -114,7 +135,7 @@ export function parseTopics(v: string | undefined): MachineTopic[] {
     seen.add(topic);
     out.push({ topic, use, match });
   }
-  return out.slice(0, 20);
+  return out.slice(0, MAX_TOPICS);
 }
 
 export function machineConfig(vars: MachineVars): MachineConfig {
@@ -126,6 +147,7 @@ export function machineConfig(vars: MachineVars): MachineConfig {
     refreshHours: int(vars.REFRESH_HOURS, 24, 1, 720),
     refillOneIn: int(vars.REFILL_ONE_IN, 4, 0, 1000),
     refillBelow: units(vars.REFILL_BELOW_USDC, REFILL_MAX_BELOW, REFILL_MAX_BELOW),
+    growMax: int(vars.GROW_MAX_TOPICS, GROW_MAX_DEFAULT, 0, GROW_MAX_LIMIT),
   };
 }
 
@@ -143,6 +165,17 @@ export interface TopicState {
   reads_at_build: number;
 }
 
+/**
+ * A topic the machine added by itself (v3.3): what it builds, the topic whose sales paid for it, and
+ * when. `avoid`: the words the kit's other topics in that use asked for when it was added. Its bundle
+ * never takes a route whose path has one of them, so it stays what it was added as.
+ */
+export interface GrownTopic extends MachineTopic {
+  parent: string;
+  at: string;
+  avoid: string[];
+}
+
 export interface MachineState {
   runs: number;
   last_run_at: string | null;
@@ -154,6 +187,18 @@ export interface MachineState {
   /** USDC that arrived in the wallet between ticks: your top-ups and the refill sales, as seen onchain. */
   received_units_total: string;
   topics: Record<string, TopicState>;
+  /** v3.3: the topics the machine added by itself, oldest first. */
+  grown: GrownTopic[];
+  /** Each topic's sales count when it last paid for a new one: "sales since it last grew" counts from here. */
+  grow_marks: Record<string, number>;
+  /** When it last looked for a new topic. */
+  grew_at: string | null;
+  /** Why it did or did not add a topic, the last time that was decided. */
+  grow_note: string | null;
+  /** Names you removed on the setup page: never added again. */
+  grow_skip: string[];
+  /** The words those removed topics asked for: nothing with them is added again either. */
+  grow_avoid: string[];
 }
 
 /** The part of Workers KV the machine uses. */
@@ -168,7 +213,10 @@ const unitString = (v: unknown): string => (typeof v === 'string' && /^\d{1,30}$
 const iso = (v: unknown): string | null => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
 const whole = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
-export const emptyState = (): MachineState => ({ runs: 0, last_run_at: null, last_note: null, balance_units: null, balance_at: null, spent_units_total: '0', received_units_total: '0', topics: {} });
+export const emptyState = (): MachineState => ({
+  runs: 0, last_run_at: null, last_note: null, balance_units: null, balance_at: null, spent_units_total: '0', received_units_total: '0', topics: {},
+  grown: [], grow_marks: {}, grew_at: null, grow_note: null, grow_skip: [], grow_avoid: [],
+});
 
 export async function loadState(store: Pick<MachineStore, 'get'>): Promise<MachineState> {
   const v = await store.get(STATE_KEY, 'json');
@@ -182,6 +230,20 @@ export async function loadState(store: Pick<MachineStore, 'get'>): Promise<Machi
       topics[name] = { built_at: iso(t.built_at), tried_at: tried, cost_units: unitString(t.cost_units), fails: whole(t.fails), sources: whole(t.sources), reads_at_build: whole(t.reads_at_build) };
     }
   }
+  // v3.3. Anything malformed is dropped: a topic the machine added is only ever what this file would have written.
+  const grown: GrownTopic[] = [];
+  const names = new Set<string>();
+  for (const g of Array.isArray(v.grown) ? v.grown : []) {
+    if (grown.length >= GROW_MAX_LIMIT || !isObj(g)) continue;
+    const at = iso(g.at);
+    const match = Array.isArray(g.match) ? g.match : null;
+    if (typeof g.topic !== 'string' || !TOPIC.test(g.topic) || names.has(g.topic) || typeof g.use !== 'string' || !USE.test(g.use) || typeof g.parent !== 'string' || !TOPIC.test(g.parent) || !at) continue;
+    if (!match || match.length > 6 || !match.every((w): w is string => typeof w === 'string' && WORD.test(w))) continue;
+    names.add(g.topic);
+    grown.push({ topic: g.topic, use: g.use, match, parent: g.parent, at, avoid: words(g.avoid) });
+  }
+  const grow_marks: Record<string, number> = {};
+  if (isObj(v.grow_marks)) for (const [name, n] of Object.entries(v.grow_marks)) if (TOPIC.test(name)) grow_marks[name] = whole(n);
   return {
     runs: whole(v.runs),
     last_run_at: iso(v.last_run_at),
@@ -191,8 +253,24 @@ export async function loadState(store: Pick<MachineStore, 'get'>): Promise<Machi
     spent_units_total: unitString(v.spent_units_total),
     received_units_total: unitString(v.received_units_total),
     topics,
+    grown,
+    grow_marks,
+    grew_at: iso(v.grew_at),
+    grow_note: typeof v.grow_note === 'string' ? v.grow_note.slice(0, 300) : null,
+    grow_skip: (Array.isArray(v.grow_skip) ? v.grow_skip : []).filter((n): n is string => typeof n === 'string' && TOPIC.test(n)).slice(-40),
+    grow_avoid: words(v.grow_avoid),
   };
 }
+
+/** Every topic the machine builds: yours, in your order, then the ones it added itself (v3.3). A name of yours wins. Pure. */
+export function allTopics(config: Pick<MachineConfig, 'topics'>, state: Pick<MachineState, 'grown'>): MachineTopic[] {
+  const yours = new Set(config.topics.map((t) => t.topic));
+  const added = state.grown.filter((g) => !yours.has(g.topic)).map(({ topic, use, match }) => ({ topic, use, match }));
+  return [...config.topics, ...added].slice(0, MAX_TOPICS);
+}
+
+/** A stored list of topic words: only well-formed ones, the newest 60. */
+const words = (v: unknown): string[] => (Array.isArray(v) ? v : []).filter((w): w is string => typeof w === 'string' && WORD.test(w)).slice(-60);
 
 const hoursBetween = (from: string, to: Date): number => (to.getTime() - Date.parse(from)) / 3600e3;
 
@@ -228,39 +306,159 @@ export interface RoutePick {
  * kit's network, a LEGIT seller, a listed cost above 0 and at most `perSource`, a recipient that is
  * none of `never` (your wallets, the machine's, the fee address), never a sell kit's /bundle route,
  * and one route per host and per recipient. With `match` words, only routes whose path contains one
- * of them; without, routes that only tell the time or echo are skipped. Pure; anything malformed is skipped.
+ * of them; without, routes that only tell the time or echo are skipped. For a topic the machine added
+ * itself (v3.3): never a route whose path contains an `avoid` word, and (`noTrivial`) never one that
+ * only tells the time, whatever its words. Pure; anything malformed is skipped.
  */
-export function pickRoutes(items: unknown, opts: { network: string; perSource: bigint; never: ReadonlySet<string>; max: number; match?: readonly string[] }): RoutePick[] {
+export function pickRoutes(items: unknown, opts: { network: string; perSource: bigint; never: ReadonlySet<string>; max: number; match?: readonly string[]; avoid?: readonly string[]; noTrivial?: boolean }): RoutePick[] {
   const out: RoutePick[] = [];
   const hosts = new Set<string>();
   const paid = new Set<string>();
   for (const r of Array.isArray(items) ? items : []) {
     if (out.length >= opts.max) break;
-    if (!isObj(r) || typeof r.url !== 'string' || r.method !== 'GET' || r.needs_inputs !== false || r.network !== opts.network) continue;
-    let url: URL;
-    try {
-      url = new URL(r.url);
-    } catch {
-      continue;
-    }
-    let path: string;
-    try {
-      path = decodeURIComponent(url.pathname).toLowerCase();
-    } catch {
-      continue;
-    }
-    if (url.protocol !== 'https:' || url.username || url.password || /^\/+bundle(\/|$)/.test(path) || hosts.has(url.host)) continue;
-    if (opts.match?.length ? !opts.match.some((w) => path.includes(w)) : TRIVIAL.test(path)) continue;
-    if (typeof r.pay_to !== 'string' || !ADDR.test(r.pay_to) || opts.never.has(r.pay_to.toLowerCase()) || paid.has(r.pay_to.toLowerCase())) continue;
-    const amount = typeof r.price_usdc === 'string' ? atomic(r.price_usdc) : null;
-    if (amount === null || amount > opts.perSource) continue;
-    const seller = isObj(r.seller) ? r.seller : {};
-    if (seller.verdict !== 'LEGIT') continue;
-    hosts.add(url.host);
-    paid.add(r.pay_to.toLowerCase());
-    out.push({ url: url.href, host: url.host, listing: { payTo: r.pay_to.toLowerCase(), amount }, seller: typeof seller.name === 'string' ? seller.name.slice(0, 80) : null });
+    const e = callable(r, opts);
+    if (!e || hosts.has(e.url.host) || paid.has(e.payTo)) continue;
+    if (opts.match?.length ? !opts.match.some((w) => e.path.includes(w)) : TRIVIAL.test(e.path)) continue;
+    if ((opts.noTrivial && TRIVIAL.test(e.path)) || opts.avoid?.some((w) => e.path.includes(w))) continue;
+    hosts.add(e.url.host);
+    paid.add(e.payTo);
+    out.push({ url: e.url.href, host: e.url.host, listing: { payTo: e.payTo, amount: e.amount }, seller: e.seller });
   }
   return out;
+}
+
+interface Callable {
+  url: URL;
+  /** The path, decoded and lowercase: what a topic's words are matched against. */
+  path: string;
+  payTo: string;
+  amount: bigint;
+  seller: string | null;
+  /** Payers the directory reports for this route over 30 days (the seller's facilitator's count: a hint, not proof). */
+  payers: number;
+}
+
+/** One item of the routes list as a route the machine may call at all (pickRoutes says which of them it does), or null. Pure. */
+function callable(r: unknown, opts: { network: string; perSource: bigint; never: ReadonlySet<string> }): Callable | null {
+  if (!isObj(r) || typeof r.url !== 'string' || r.method !== 'GET' || r.needs_inputs !== false || r.network !== opts.network) return null;
+  let url: URL;
+  let path: string;
+  try {
+    url = new URL(r.url);
+    path = decodeURIComponent(url.pathname).toLowerCase();
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || /^\/+bundle(\/|$)/.test(path)) return null;
+  if (typeof r.pay_to !== 'string' || !ADDR.test(r.pay_to) || opts.never.has(r.pay_to.toLowerCase())) return null;
+  const amount = typeof r.price_usdc === 'string' ? atomic(r.price_usdc) : null;
+  if (amount === null || amount > opts.perSource) return null;
+  const seller = isObj(r.seller) ? r.seller : {};
+  if (seller.verdict !== 'LEGIT') return null;
+  const reported = isObj(r.directory_reported) ? r.directory_reported : {};
+  return { url, path, payTo: r.pay_to.toLowerCase(), amount, seller: typeof seller.name === 'string' ? seller.name.slice(0, 80) : null, payers: whole(reported.payers_30d) };
+}
+
+/**
+ * Forgets a topic the machine added (v3.3; the setup page's Remove): out of what it builds, its build
+ * record gone, and its name and its words kept so nothing like it is added again. What its parent
+ * earned stays spent.
+ * Returns whether the machine had added a topic of that name; changes nothing when it had not.
+ */
+export function pruneGrown(state: MachineState, topic: string): boolean {
+  const gone = state.grown.find((g) => g.topic === topic);
+  if (!gone) return false;
+  state.grow_avoid = [...new Set([...state.grow_avoid, ...gone.match])].slice(-60);
+  state.grown = state.grown.filter((g) => g.topic !== topic);
+  state.topics = Object.fromEntries(Object.entries(state.topics).filter(([name]) => name !== topic));
+  state.grow_skip = [...state.grow_skip.filter((n) => n !== topic), topic].slice(-40);
+  return true;
+}
+
+/** What the machine knows about a topic when it decides whether to grow: whether it is on sale, what it sold in all, what a read costs. */
+export interface TopicFacts {
+  topic: string;
+  use: string;
+  built: boolean;
+  sold: number;
+  charge: bigint;
+}
+
+/**
+ * Grow when paid (v3.3): the topic whose sales pay for a new one, or why there is none now. In order:
+ * growing is on and has room; it last looked a day or more ago; every topic it added before has sold,
+ * or has had GROW_PATIENCE_DAYS to; and some topic on sale sold at least GROW_MIN_SALES times since it
+ * last paid for one, worth at least what one run may spend. Of several, the one that earned most. Pure.
+ */
+export function growthParent(a: { config: Pick<MachineConfig, 'topics' | 'growMax' | 'perRun'>; state: Pick<MachineState, 'grown' | 'grow_marks' | 'grew_at'>; facts: readonly TopicFacts[]; now: Date }): { parent: TopicFacts } | { why: string } {
+  const { config, state, facts, now } = a;
+  if (config.growMax < 1) return { why: 'growing is off' };
+  if (state.grown.length >= config.growMax) return { why: `it has added the ${state.grown.length} topic${state.grown.length === 1 ? '' : 's'} it may` };
+  if (allTopics(config, state).length >= MAX_TOPICS) return { why: `it already has ${MAX_TOPICS} topics` };
+  if (state.grew_at !== null && hoursBetween(state.grew_at, now) < GROW_GAP_HOURS) return { why: 'it looked for a new topic less than a day ago' };
+  for (const g of state.grown) {
+    const sold = facts.find((f) => f.topic === g.topic)?.sold ?? 0;
+    if (sold < 1 && hoursBetween(g.at, now) < GROW_PATIENCE_DAYS * 24) return { why: `${g.topic}, which it added, has not sold yet: list it, and the next one waits for its first sale` };
+  }
+  let best: { fact: TopicFacts; since: number; earned: bigint } | null = null;
+  let parent: { fact: TopicFacts; earned: bigint } | null = null;
+  for (const f of facts) {
+    if (!f.built) continue;
+    const since = Math.max(0, f.sold - (state.grow_marks[f.topic] ?? 0));
+    const earned = BigInt(since) * f.charge;
+    if (!best || earned > best.earned) best = { fact: f, since, earned };
+    if (since >= GROW_MIN_SALES && earned >= config.perRun && (!parent || earned > parent.earned)) parent = { fact: f, earned };
+  }
+  if (parent) return { parent: parent.fact };
+  if (!best) return { why: 'no topic is on sale yet' };
+  return { why: `no topic has earned a new one yet: ${best.fact.topic} is closest, with ${best.since} sale${best.since === 1 ? '' : 's'} worth ${usdcString(best.earned)} of ${usdcString(config.perRun)} USDC since it last grew (it takes ${GROW_MIN_SALES} or more)` };
+}
+
+/** Words that say nothing about what a route sells. */
+const PLAIN = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'x402', 'paid', 'free', 'get', 'json', 'data', 'info', 'list', 'all', 'the', 'and', 'for', 'latest', 'public', 'index', 'agent', 'agents', 'echo', 'ping', 'time', 'health', 'status', 'hello', 'test', 'version', 'uptime']);
+
+/**
+ * The topic to add in `use` (v3.3), from the routes list alone. It reads the routes the machine may
+ * call that only tell no time and that no topic of this kit in that use takes yet (`topics`' words,
+ * and `avoid`: the words of additions you removed), and takes the word in their paths whose routes
+ * the directory reports the most payers for over 30 days: buyers already pay for it. Ties: the word
+ * more sellers share, then the one on more routes, then the one listed first, then the alphabet. A
+ * word is 3 to 24 letters or digits that says something (not "api", "v1", a number, or the use's own
+ * name). The topic is named after the use and the word ("market-data-funding") and asks for that
+ * word; a word found on one route only becomes that route's own name ("market-data-kalshi-scanner").
+ * `avoid` in the answer is what its bundle must never take. Null when there is nothing new. Pure.
+ */
+export function nextTopic(items: unknown, opts: { use: string; network: string; perSource: bigint; never: ReadonlySet<string>; topics: readonly MachineTopic[]; avoid?: readonly string[]; names: ReadonlySet<string> }): (MachineTopic & { avoid: string[] }) | null {
+  if (!USE.test(opts.use)) return null;
+  const used = [...new Set([...opts.topics.filter((t) => t.use === opts.use).flatMap((t) => t.match), ...(opts.avoid ?? [])])];
+  const own = new Set(opts.use.split(/[^a-z0-9]+/));
+  const found = new Map<string, { sellers: Set<string>; routes: number; payers: number; first: number; last: string }>();
+  let n = 0;
+  for (const r of Array.isArray(items) ? items : []) {
+    const e = callable(r, opts);
+    if (!e || TRIVIAL.test(e.path) || used.some((w) => e.path.includes(w))) continue;
+    const at = n++;
+    const last = e.path.split('/').filter(Boolean).pop() ?? '';
+    for (const word of new Set(e.path.split(/[^a-z0-9]+/))) {
+      if (word.length < 3 || word.length > 24 || /^\d+$/.test(word) || PLAIN.has(word) || own.has(word) || used.some((w) => w.includes(word))) continue;
+      const f = found.get(word) ?? { sellers: new Set<string>(), routes: 0, payers: 0, first: at, last };
+      f.sellers.add(e.payTo);
+      f.routes += 1;
+      f.payers += e.payers;
+      found.set(word, f);
+    }
+  }
+  const prefix = opts.use.replace(/_/g, '-');
+  const ranked = [...found].map(([word, f]) => ({ word, ...f })).sort((x, y) => y.payers - x.payers || y.sellers.size - x.sellers.size || y.routes - x.routes || x.first - y.first || (x.word < y.word ? -1 : 1));
+  for (const c of ranked) {
+    // A word on one route only: that route's own name says more than the word ("solana-priority-fee", not "fee").
+    const asks = c.routes === 1 && WORD.test(c.last) && !PLAIN.has(c.last) && !own.has(c.last) ? [c.last, c.word] : [c.word];
+    for (const ask of asks) {
+      const topic = `${prefix}-${ask}`;
+      if (TOPIC.test(topic) && !opts.names.has(topic)) return { topic, use: opts.use, match: [ask], avoid: used.slice(-60) };
+    }
+  }
+  return null;
 }
 
 /** The wallet's USDC balance, read from the chain (balanceOf). Throws when the RPC gives no clean answer. */
@@ -426,12 +624,14 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   state.balance_at = now.toISOString();
   const check = balanceCheck(balance);
   if (!check.ok) return idle(check.reason);
-  if (!config.topics.length) return idle('no MACHINE_TOPICS set');
+  if (!config.topics.length && !state.grown.length) return idle('no MACHINE_TOPICS set');
 
-  // The first topic that is due, in the order you listed them.
+  // The first topic that is due, in the order you listed them, then the ones the machine added (v3.3).
+  const topics = allTopics(config, state);
   const yours: string[] = [];
+  const facts: TopicFacts[] = [];
   const firstDue = async () => {
-    for (const t of config.topics) {
+    for (const t of topics) {
       const have = await store.getWithMetadata(t.topic);
       const meta = isObj(have.metadata) ? have.metadata : {};
       // A bundle you uploaded yourself is yours: the machine never writes over it. Give the topic a
@@ -444,21 +644,59 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
       const charge = topicPrice(storedCharge, deps.defaultCharge);
       const count = (await readCount(store, t.topic)).count;
       const before = state.topics[t.topic];
+      facts.push({ topic: t.topic, use: t.use, built: have.value !== null && typeof before?.built_at === 'string', sold: count, charge });
       if (due(before, now, count - (before?.reads_at_build ?? 0), charge, config.refreshHours).due) return { ...t, count, storedCharge };
     }
     return null;
   };
-  const chosen = await firstDue();
-  if (!chosen) return idle(yours.length ? `nothing is due; left alone because you uploaded them yourself: ${yours.join(', ')}` : 'nothing is due');
+  let chosen: (MachineTopic & { count: number; storedCharge: string | undefined }) | null = await firstDue();
+  const never = new Set([...deps.ownWallets.map((w) => w.toLowerCase()), address, FEE_TO.toLowerCase()]);
+  let looked: RoutesAnswer | null = null;
+  let added: string | null = null;
+  if (!chosen) {
+    // Nothing of what it has is due: has a topic's sales paid for a new one (v3.3)? Decided from the
+    // sales it counted and the routes list alone; nothing is signed here.
+    const nothing = yours.length ? `nothing is due; left alone because you uploaded them yourself: ${yours.join(', ')}` : 'nothing is due';
+    const grow = growthParent({ config, state, facts, now });
+    if ('why' in grow) {
+      state.grow_note = grow.why;
+      return idle(nothing);
+    }
+    looked = await routesFor(deps, grow.parent.use);
+    const answered = Array.isArray(looked.items) && looked.items.length > 0;
+    // One look a day, found or not. A list that gave no answer at all is not a look: the next run asks again.
+    if (answered) state.grew_at = now.toISOString();
+    const names = new Set([...topics.map((t) => t.topic), ...Object.keys(state.topics), ...state.grow_skip]);
+    let child: (MachineTopic & { avoid: string[] }) | null = null;
+    for (let i = 0; i < 4 && !child; i++) {
+      const next = nextTopic(looked.items, { use: grow.parent.use, network: deps.chain.network, perSource: config.perSource, never, topics, avoid: state.grow_avoid, names });
+      if (!next) break;
+      // A name something is already stored under (a bundle you uploaded) is yours: the next word, then.
+      if ((await store.getWithMetadata(next.topic)).value !== null) names.add(next.topic);
+      else child = next;
+    }
+    if (!child) {
+      state.grow_note = answered
+        ? `${grow.parent.topic} has earned a new topic, but the ${grow.parent.use} routes hold nothing this kit does not sell yet; it looks again in a day`
+        : `${grow.parent.topic} has earned a new topic, but the routes list gave ${looked.why ?? 'nothing'}; the next run asks again`;
+      return idle(`${nothing}; ${state.grow_note}`);
+    }
+    state.grown.push({ ...child, parent: grow.parent.topic, at: now.toISOString() });
+    state.grow_marks[grow.parent.topic] = grow.parent.sold;
+    state.grow_note = `added ${child.topic}: ${grow.parent.topic}'s sales paid for it`;
+    added = child.topic;
+    chosen = { topic: child.topic, use: child.use, match: child.match, count: (await readCount(store, child.topic)).count, storedCharge: undefined };
+  }
+  const building = chosen;
 
   const signer = signerFor(secret, balance, config.perRun, address);
   const started = signer.remaining;
   const buyDeps: BuyDeps = { fetch: deps.fetch, signer, chain: deps.chain, now: deps.clock, random32: deps.random32 };
-  const was = state.topics[chosen.topic];
+  const was = state.topics[building.topic];
   // Written BEFORE anything is signed: if this run dies half way (a seller that hangs, a platform
   // limit, a failed write later), the topic still carries a failed try that cost the whole run limit,
   // so it waits RETRY_HOURS and its sales must cover that much more. If this write fails, nothing is signed.
-  state.topics[chosen.topic] = {
+  state.topics[building.topic] = {
     built_at: was?.built_at ?? null,
     tried_at: now.toISOString(),
     cost_units: (BigInt(was?.cost_units ?? '0') + started).toString(),
@@ -466,7 +704,7 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     sources: was?.sources ?? 0,
     reads_at_build: was?.reads_at_build ?? 0,
   };
-  state.last_note = `building ${chosen.topic}`;
+  state.last_note = `building ${building.topic}`;
   await store.put(STATE_KEY, JSON.stringify(state));
   /**
    * A failed attempt. One that signed nothing (no routes answer, no route to call) cannot drain the
@@ -476,11 +714,11 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
    */
   const failed = (spent: bigint): void => {
     if (spent === 0n) {
-      state.topics = Object.fromEntries(Object.entries(state.topics).filter(([name]) => name !== chosen.topic));
-      if (was) state.topics[chosen.topic] = was;
+      state.topics = Object.fromEntries(Object.entries(state.topics).filter(([name]) => name !== building.topic));
+      if (was) state.topics[building.topic] = was;
       return;
     }
-    state.topics[chosen.topic] = {
+    state.topics[building.topic] = {
       built_at: was?.built_at ?? null,
       tried_at: now.toISOString(),
       cost_units: (BigInt(was?.cost_units ?? '0') + spent).toString(),
@@ -496,15 +734,17 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     return spent;
   };
 
-  const routes = await routesFor(deps, chosen.use);
-  const never = new Set([...deps.ownWallets.map((w) => w.toLowerCase()), address, FEE_TO.toLowerCase()]);
-  const picks = pickRoutes(routes.items, { network: deps.chain.network, perSource: config.perSource, never, max: config.sources, match: chosen.match });
+  // A topic added in this run is built from the routes answer that named it.
+  const routes = looked ?? (await routesFor(deps, building.use));
+  // A topic the machine added itself keeps to what it was added as: no route another topic's words take, none that only tells the time.
+  const itsOwn = config.topics.some((t) => t.topic === building.topic) ? undefined : state.grown.find((g) => g.topic === building.topic);
+  const picks = pickRoutes(routes.items, { network: deps.chain.network, perSource: config.perSource, never, max: config.sources, match: building.match, ...(itsOwn ? { avoid: itsOwn.avoid, noTrivial: true } : {}) });
   if (!picks.length) {
     const spent = settle();
     failed(spent);
     // Say which it was: the routes list gave no answer at all, or it answered and nothing in it fits this topic.
     const empty = !Array.isArray(routes.items) || routes.items.length === 0;
-    return done({ acted: true, topic: chosen.topic, bought: 0, spent, note: `no route to call for ${chosen.use} right now${empty && routes.why ? ` (the routes list gave ${routes.why})` : ''}` });
+    return done({ acted: true, topic: building.topic, bought: 0, spent, note: `no route to call for ${building.use} right now${empty && routes.why ? ` (the routes list gave ${routes.why})` : ''}` });
   }
 
   const sources: Record<string, unknown>[] = [];
@@ -516,7 +756,7 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   if (!sources.length) {
     const spent = settle();
     failed(spent);
-    return done({ acted: true, topic: chosen.topic, bought: 0, spent, note: `no seller answered for ${chosen.topic}` });
+    return done({ acted: true, topic: building.topic, bought: 0, spent, note: `no seller answered for ${building.topic}` });
   }
   // The market context for this use (who sells it and what a call typically costs): what the routes
   // answer carried, at no cost (v3.2). A routes answer without one leaves the bundle without it.
@@ -526,8 +766,8 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   const bundle = (list: Record<string, unknown>[]) =>
     JSON.stringify({
       kind: 'machine-bundle',
-      topic: chosen.topic,
-      use: chosen.use,
+      topic: building.topic,
+      use: building.use,
       built_at: now.toISOString(),
       sources: list,
       ...(context ? { context } : {}),
@@ -541,13 +781,13 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   }
   if (new TextEncoder().encode(text).length > MAX_BUNDLE_BYTES) {
     failed(spent);
-    return done({ acted: true, topic: chosen.topic, bought: sources.length, spent, note: `the answers for ${chosen.topic} were too large to sell as one bundle` });
+    return done({ acted: true, topic: building.topic, bought: sources.length, spent, note: `the answers for ${building.topic} were too large to sell as one bundle` });
   }
-  await store.put(chosen.topic, text, {
-    metadata: { updated_at: now.toISOString(), reads_at_upload: chosen.count, ...(chosen.storedCharge !== undefined ? { price_usdc: chosen.storedCharge } : {}), machine: true },
+  await store.put(building.topic, text, {
+    metadata: { updated_at: now.toISOString(), reads_at_upload: building.count, ...(building.storedCharge !== undefined ? { price_usdc: building.storedCharge } : {}), machine: true },
   });
-  state.topics[chosen.topic] = { built_at: now.toISOString(), tried_at: now.toISOString(), cost_units: spent.toString(), fails: 0, sources: kept.length, reads_at_build: chosen.count };
-  return done({ acted: true, topic: chosen.topic, bought: kept.length, spent, note: `built ${chosen.topic} from ${kept.length} source${kept.length === 1 ? '' : 's'} for ${usdcString(spent)} USDC` });
+  state.topics[building.topic] = { built_at: now.toISOString(), tried_at: now.toISOString(), cost_units: spent.toString(), fails: 0, sources: kept.length, reads_at_build: building.count };
+  return done({ acted: true, topic: building.topic, bought: kept.length, spent, note: `${added ? 'added and ' : ''}built ${building.topic} from ${kept.length} source${kept.length === 1 ? '' : 's'} for ${usdcString(spent)} USDC` });
 }
 
 /**
@@ -589,10 +829,23 @@ export function machineStatus(state: MachineState, config: MachineConfig, addres
     // v3.2: the machine never pays makememoneynomistakes.ai. Both stay in the answer, false, for readers written for v3.0 and v3.1.
     pays_for_routes: false,
     pays_for_context: false,
-    topics: config.topics.map((t) => {
+    topics: allTopics(config, state).map((t) => {
       const s = state.topics[t.topic];
-      return { topic: t.topic, use: t.use, match: t.match, built_at: s?.built_at ?? null, tried_at: s?.tried_at ?? null, to_cover_usdc: s ? usdc(s.cost_units) : null, failed_in_a_row: s?.fails ?? 0, sources: s?.sources ?? 0 };
+      const from = config.topics.some((y) => y.topic === t.topic) ? undefined : state.grown.find((g) => g.topic === t.topic)?.parent;
+      return {
+        topic: t.topic, use: t.use, match: t.match, built_at: s?.built_at ?? null, tried_at: s?.tried_at ?? null, to_cover_usdc: s ? usdc(s.cost_units) : null, failed_in_a_row: s?.fails ?? 0, sources: s?.sources ?? 0,
+        // v3.3: a topic the machine added itself names the topic whose sales paid for it.
+        ...(from !== undefined ? { added_by_sales_of: from } : {}),
+      };
     }),
-    rules: 'Never signs while holding more than 1 USDC. Refreshes a topic only after its own sales covered the last refresh. Pays only LEGIT sellers listed by makememoneynomistakes.ai, never another sell kit, never its owner.',
+    // v3.3, grow when paid: how many topics it may add and has added, when it last looked, and why it did or did not.
+    growth: {
+      may_add: config.growMax,
+      added: state.grown.length,
+      after: `${GROW_MIN_SALES} or more sales of one topic since it last grew, worth at least ${usdcString(config.perRun)} USDC`,
+      looked_at: state.grew_at,
+      note: state.grow_note,
+    },
+    rules: 'Never signs while holding more than 1 USDC. Refreshes a topic only after its own sales covered the last refresh. Adds a topic only after one topic\'s sales paid for it. Pays only LEGIT sellers listed by makememoneynomistakes.ai, never another sell kit, never its owner.',
   };
 }
