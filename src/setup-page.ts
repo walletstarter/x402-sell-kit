@@ -31,6 +31,7 @@ button:disabled{opacity:.5;cursor:default}
 #msg:empty{display:none}
 #token{width:100%}
 code{font:14px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
+a{color:inherit}
 .ok{color:var(--ok)}.bad{color:var(--bad)}
 ul{margin:0 0 10px;padding-left:20px}
 table{width:100%;border-collapse:collapse;font-size:14px}
@@ -79,6 +80,8 @@ function show(s){
   check(list,!s.checks.config,s.checks.config||'The kit\\'s settings are in order.');
   check(list,s.checks.real_money,s.checks.real_money?'This kit is on Base (real money).':'This kit is on Base Sepolia (test money). The machine only finds sellers on Base. To switch without a terminal: in your copy of the kit on GitHub, edit wrangler.toml so NETWORK is "eip155:8453" and commit; Cloudflare deploys it again by itself. Then add your CDP key (README, step 4).');
   if(s.checks.real_money)check(list,s.checks.cdp_keys,s.checks.cdp_keys?'Your CDP key is set, so sales can settle.':'Add your CDP key as two secrets, CDP_API_KEY_ID and CDP_API_KEY_SECRET: Cloudflare dashboard, Workers & Pages, this Worker, Settings, Variables and Secrets, Add (type Secret), then Deploy. Without it no sale settles.');
+  check(list,s.checks.list_cors,s.checks.list_cors?'A topic can be listed in the x402 Bazaar from a browser.':'To list a topic in the x402 Bazaar from a browser, CORS_ORIGINS must name '+s.list_page+': take the # off that line in wrangler.toml in your copy on GitHub (README, step 5).');
+  $('listlink').href=s.list_page+'/?kit='+encodeURIComponent(location.origin);
   $('checks').hidden=false;
   var w=s.wallet;
   replaceWith=s.replace_with||null;
@@ -227,6 +230,7 @@ export function setupPage(nonce: string): string {
 <p>It runs by itself at 23 minutes past each hour: one topic a run, and a topic is refreshed only after its own sales covered its last build.</p>
 <div class="row"><button id="runnow" type="button">Run once now</button></div>
 <table><thead><tr><th>Topic</th><th>Built</th><th>Sources</th><th>To cover</th></tr></thead><tbody id="built"></tbody></table>
+<p class="dim">A built topic reaches the x402 Bazaar after its first sale. To pay that first read yourself, once, from a browser wallet: <a id="listlink" rel="noopener">open the listing page</a> (on a phone, inside your wallet app's own browser).</p>
 <p class="dim">Anyone can read the same status at /machine. It never shows the key.</p>
 </section>
 </main>

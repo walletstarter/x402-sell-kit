@@ -98,6 +98,8 @@ function readConfig(env: Env): bigint {
 }
 
 const mmnmOrigin = (env: Env) => (env.MMNM_ORIGIN && /^https:\/\/[^/]+$/.test(env.MMNM_ORIGIN) ? env.MMNM_ORIGIN : DEFAULT_MMNM_ORIGIN);
+/** The hosted page a topic's first read can be paid from in a browser (README, step 5): app.<the site>. It needs CORS_ORIGINS to name it. */
+const listPage = (env: Env) => mmnmOrigin(env).replace('https://', 'https://app.');
 /** DISPLAY_NAME as makememoneynomistakes.ai will accept it: 1 to 24 letters, digits, spaces and . _ ' -, not an address. */
 const displayName = (env: Env): string | null => {
   const name = (env.DISPLAY_NAME ?? '').replace(/\s+/g, ' ').trim();
@@ -418,7 +420,8 @@ app.get('/machine/setup/state', async (c) => {
   return c.json({
     kit_version: KIT_VERSION,
     network: env.NETWORK,
-    checks: { config, real_money: env.NETWORK === 'eip155:8453', cdp_keys: Boolean(env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) },
+    checks: { config, real_money: env.NETWORK === 'eip155:8453', cdp_keys: Boolean(env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET), list_cors: allowedOrigins(env.CORS_ORIGINS).includes(listPage(env)) },
+    list_page: listPage(env),
     wallet,
     can_make: !env.MACHINE_KEY, // a MACHINE_KEY kit's wallet is its secret: none is made here
     // What POST /machine/setup/wallet must be told to replace, when a wallet is stored: its address, or "unreadable".

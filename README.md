@@ -108,7 +108,9 @@ Without a terminal (a kit made with the button above):
 
 1. In your copy of this repository on GitHub, open `wrangler.toml`, select the pencil, change
    `NETWORK = "eip155:84532"` to `NETWORK = "eip155:8453"` and commit. Cloudflare builds and
-   deploys your copy again by itself.
+   deploys your copy again by itself. While you are in that file, for step 5 from a browser: take
+   the `#` off the `CORS_ORIGINS = "https://app.makememoneynomistakes.ai"` line, and set
+   `OWN_WALLETS` to the wallet you will pay your listings from.
 2. Make an API key in your own Coinbase Developer Platform account, then add its two parts as
    secrets: Cloudflare dashboard > Workers & Pages > your Worker > Settings > Variables and
    Secrets > Add, type Secret, once for `CDP_API_KEY_ID` and once for `CDP_API_KEY_SECRET`, then
@@ -124,6 +126,14 @@ From a terminal instead:
 
 The route declares Bazaar discovery metadata (`declareDiscoveryExtension`). The CDP Bazaar indexes
 a route after its first payment settled through the CDP facilitator, usually within 15 minutes.
+
+Without a terminal: open `https://app.makememoneynomistakes.ai/?kit=https://<your-worker>.workers.dev`
+in a browser that has a wallet (on a phone, your wallet app's own browser). Connect the wallet,
+select "Read my kit's topics", pick the topic and pay its listing: one read's cost, from that wallet
+to your `PAY_TO`, signed in your wallet. It works for a topic the machine built as for one you
+uploaded. The page can reach your kit only when `CORS_ORIGINS` names it (step 4), the wallet you
+pay from must not be `PAY_TO` itself, and no fee goes to makememoneynomistakes.ai for it. The
+machine's setup page (step 9) links there with your kit already named.
 Keep `DESCRIPTION` one plain line that describes the endpoint; the Bazaar screens out text that
 instructs agents. Keep it at most 400 characters: every payer echoes it back inside its payment, and
 the CDP facilitator refuses the payment outright when a route's text passes about 510 characters
