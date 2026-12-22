@@ -18,8 +18,11 @@ id = "replace-with-your-kv-namespace-id"
 [vars]
 # What one bundle read costs. Keep it above what the bundle cost you, divided by the reads you expect.
 PRICE_USDC = "0.02"
-# Test on Base Sepolia first; switch to "eip155:8453" for real money.
-NETWORK = "eip155:84532"
+# "auto" (v3.2): Base, real money, once both parts of your CDP key are set as secrets
+# (CDP_API_KEY_ID, CDP_API_KEY_SECRET); Base Sepolia, test money, until then. So going live is
+# adding the key, with no edit here. To stay on one network whatever keys are set, name it:
+# "eip155:84532" (Base Sepolia) or "eip155:8453" (Base).
+NETWORK = "auto"
 # At most 400 characters: payers echo it back inside each payment and the facilitator refuses a
 # longer one, so every sale would fail. The Worker refuses to serve past 400.
 DESCRIPTION = "Curated JSON bundles from several x402 sources, one call each."
@@ -27,10 +30,13 @@ DESCRIPTION = "Curated JSON bundles from several x402 sources, one call each."
 # /bundle without its query, and only if that answers 402 unpaid (unset = 404, never listed).
 # DEFAULT_TOPIC = "base-usdc-daily"
 # Optional: your own paying wallets, comma-separated. Reads they pay for (tests, listing payments)
-# are never counted as sales in GET /stats (README, step 7).
+# are never counted as sales in GET /stats (README, step 7). The machine's setup page saves them
+# too, with no edit here.
 # OWN_WALLETS = "0xYourOtherWallet"
-# Optional: web origins whose pages may pay from a browser wallet, comma-separated (unset = no CORS).
-# CORS_ORIGINS = "https://app.makememoneynomistakes.ai"
+# Web origins whose pages may pay from a browser wallet, comma-separated. As deployed (v3.2) it names
+# the one page a topic's first read is paid from in a browser (README, step 5), so listing works
+# without an edit. Empty ("") = no CORS: then no web page can reach this Worker.
+CORS_ORIGINS = "https://app.makememoneynomistakes.ai"
 # Optional (v2): the name on your row at makememoneynomistakes.ai/results, up to 24 letters, digits, spaces
 # and . _ ' -. Rows never show an address; without a name yours is a numbered row.
 # DISPLAY_NAME = "Night Owl Data"
@@ -49,8 +55,7 @@ DESCRIPTION = "Curated JSON bundles from several x402 sources, one call each."
 # (0.50 at most). "0" = never: then you refill it yourself.
 # REFILL_ONE_IN = "4"
 # REFILL_BELOW_USDC = "0.50"
-# "false": never pay makememoneynomistakes.ai for its routes answer or the market context (free answer or the last one kept).
-# MMNM_PAY = "true"
+# (v3.2) MMNM_PAY and MMNM_CONTEXT do nothing any more: the machine never pays makememoneynomistakes.ai.
 
 # v3: the machine's tick. It does nothing until the kit has a machine wallet (/machine/setup, or a
 # MACHINE_KEY secret); with one, it reads the wallet's balance and builds at most one topic that is due.

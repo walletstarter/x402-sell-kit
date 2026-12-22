@@ -13,10 +13,14 @@
 // another sell kit's /bundle, never your own wallets and never itself. Before it signs anything in a
 // run it writes down that the run began, so a run that dies half way is still counted against the
 // topic. Nothing here promises a sale.
+//
+// Since v3.2 it never pays makememoneynomistakes.ai: its routes answer, and the market context a
+// bundle carries, are free for kits (asked with `kit=<version>`). The one sale in twenty (src/fee.ts)
+// is the only thing that site is paid.
 // No Hono and no x402 package here, so it can be tested alone.
 
 import { buy, type BuyDeps, type Listing } from './pay';
-import { FEE_TO } from './fee';
+import { FEE_TO, KIT_VERSION } from './fee';
 import { atomic, topicPrice, usdcString } from './price';
 import { readCount } from './sales';
 import { addressOf, balanceCheck, CAP_UNITS, type Chain, keyFromHex, signerFor } from './wallet';
@@ -25,12 +29,8 @@ import { addressOf, balanceCheck, CAP_UNITS, type Chain, keyFromHex, signerFor }
 export const STATE_KEY = 'machine:state';
 export const routesKey = (use: string): string => `machine:routes:${use}`;
 
-/** The most the machine pays makememoneynomistakes.ai for one routes answer ($0.005; it asks $0.002 past the free allowance). */
-export const PICKS_MAX_UNITS = 5_000n;
 /** Hard ceiling of the refill threshold: half the wallet's cap, so a few late refills can never reach $1. */
 export const REFILL_MAX_BELOW = CAP_UNITS / 2n;
-/** The most the machine pays makememoneynomistakes.ai for the market context of one bundle ($0.02; the market report asks $0.01). */
-export const CONTEXT_MAX_UNITS = 20_000n;
 /** The most one sale may cost and still be a refill ($0.05): a refill is small change, never a large sale. */
 export const REFILL_MAX_CHARGE_UNITS = 50_000n;
 /** A topic whose build failed is tried again after this long, not every tick. */
@@ -70,10 +70,6 @@ export interface MachineConfig {
   sources: number;
   /** A sold topic is refreshed at most this often (REFRESH_HOURS, default 24). */
   refreshHours: number;
-  /** Whether the machine may pay makememoneynomistakes.ai for its routes answer (MMNM_PAY, default "true"). */
-  payForPicks: boolean;
-  /** Whether each bundle carries the market context for its use, paid to makememoneynomistakes.ai (MMNM_CONTEXT, default "true"; off whenever MMNM_PAY is). */
-  payForContext: boolean;
   /** One sale in this many is paid into the machine wallet while it is low (REFILL_ONE_IN, default 4; "0" = never). */
   refillOneIn: number;
   /** Refills stop once the wallet would hold more than this (REFILL_BELOW_USDC, default 0.50, at most 0.50). */
@@ -86,8 +82,6 @@ export interface MachineVars {
   MAX_RUN_USDC?: string;
   MACHINE_SOURCES?: string;
   REFRESH_HOURS?: string;
-  MMNM_PAY?: string;
-  MMNM_CONTEXT?: string;
   REFILL_ONE_IN?: string;
   REFILL_BELOW_USDC?: string;
 }
@@ -124,15 +118,12 @@ export function parseTopics(v: string | undefined): MachineTopic[] {
 }
 
 export function machineConfig(vars: MachineVars): MachineConfig {
-  const off = (v: string | undefined) => (v ?? 'true').trim().toLowerCase() === 'false';
   return {
     topics: parseTopics(vars.MACHINE_TOPICS),
     perSource: units(vars.MAX_SOURCE_USDC, 20_000n, 250_000n),
     perRun: units(vars.MAX_RUN_USDC, 100_000n, CAP_UNITS),
     sources: int(vars.MACHINE_SOURCES, 3, 1, 5),
     refreshHours: int(vars.REFRESH_HOURS, 24, 1, 720),
-    payForPicks: !off(vars.MMNM_PAY),
-    payForContext: !off(vars.MMNM_PAY) && !off(vars.MMNM_CONTEXT),
     refillOneIn: int(vars.REFILL_ONE_IN, 4, 0, 1000),
     refillBelow: units(vars.REFILL_BELOW_USDC, REFILL_MAX_BELOW, REFILL_MAX_BELOW),
   };
@@ -315,7 +306,7 @@ export interface MachineDeps {
   origin: string;
   /**
    * Only for a kit run by makememoneynomistakes.ai itself (the MMNM_TOKEN secret): its routes are read
-   * from the origin's owner route with this token, and the origin is never paid. Never logged or stored.
+   * from the origin's owner route with this token. Never logged or stored.
    */
   originToken?: string;
   config: MachineConfig;
@@ -334,31 +325,41 @@ export interface RunReport {
   wallet?: string;
 }
 
-/** The routes for a use: asked from the origin (paid when it asks and MMNM_PAY allows), else the last answer kept. */
-async function routesFor(deps: MachineDeps, buyDeps: BuyDeps, use: string): Promise<{ items: unknown; paid: bigint }> {
-  const url = `${deps.origin}/api/v1/pathways/routes?use=${encodeURIComponent(use)}&budget=${usdcString(deps.config.perSource)}&limit=50`;
-  let paid = 0n;
+/** What the origin said about a use: its routes, and (v3.2) the market view of that use when it sent one. */
+interface RoutesAnswer {
+  items: unknown;
+  /** The origin's market view of the use (who sells it, what a call typically costs), when it sent one. */
+  market: Record<string, unknown> | null;
+  as_of: string | null;
+  /** Why there is no fresh answer, for the run's note: "HTTP 402", "no answer", "an answer that could not be read". Null when there is one. */
+  why: string | null;
+}
+
+/**
+ * The routes for a use: asked from the origin, free (v3.2: the machine never pays that site; `kit=`
+ * names this request as a kit's, which has its own free allowance there), else the last answer kept.
+ */
+async function routesFor(deps: MachineDeps, use: string): Promise<RoutesAnswer> {
+  const query = `use=${encodeURIComponent(use)}&budget=${usdcString(deps.config.perSource)}&limit=50&kit=${encodeURIComponent(KIT_VERSION)}`;
+  let why: string | null = null;
   try {
-    let body: string | null = null;
-    if (deps.originToken) {
-      const own = `${deps.origin}/owner/machine/routes?use=${encodeURIComponent(use)}&budget=${usdcString(deps.config.perSource)}&limit=50`;
-      const res = await deps.fetch(own, { method: 'GET', headers: { accept: 'application/json', authorization: `Bearer ${deps.originToken}` }, redirect: 'manual', signal: AbortSignal.timeout(20_000) });
-      if (res.status === 200) body = await res.text();
-    } else if (deps.config.payForPicks) {
-      const got = await buy(buyDeps, url, { payTo: FEE_TO.toLowerCase(), amount: PICKS_MAX_UNITS });
-      paid = got.paid;
-      if (got.ok) body = got.body;
+    const res = deps.originToken
+      ? await deps.fetch(`${deps.origin}/owner/machine/routes?${query}`, { method: 'GET', headers: { accept: 'application/json', authorization: `Bearer ${deps.originToken}` }, redirect: 'manual', signal: AbortSignal.timeout(20_000) })
+      : await deps.fetch(`${deps.origin}/api/v1/pathways/routes?${query}`, { method: 'GET', headers: { accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+    if (res.status === 200) {
+      const json: unknown = JSON.parse(await res.text());
+      if (isObj(json) && Array.isArray(json.items)) {
+        const market = isObj(json.market) ? json.market : null;
+        const as_of = typeof json.as_of === 'string' ? json.as_of : null;
+        await deps.store.put(routesKey(use), JSON.stringify({ fetched_at: deps.now.toISOString(), items: json.items, market, as_of }), { expirationTtl: ROUTES_TTL_SECONDS });
+        return { items: json.items, market, as_of, why: null };
+      }
+      why = 'an answer that could not be read';
     } else {
-      const res = await deps.fetch(url, { method: 'GET', headers: { accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(20_000) });
-      if (res.status === 200) body = await res.text();
-    }
-    const json: unknown = body === null ? null : JSON.parse(body);
-    if (isObj(json) && Array.isArray(json.items)) {
-      await deps.store.put(routesKey(use), JSON.stringify({ fetched_at: deps.now.toISOString(), items: json.items }), { expirationTtl: ROUTES_TTL_SECONDS });
-      return { items: json.items, paid };
+      why = `HTTP ${res.status}`;
     }
   } catch {
-    // Fall through to the answer kept from an earlier run.
+    why = 'no answer';
   }
   let kept: unknown = null;
   try {
@@ -366,8 +367,10 @@ async function routesFor(deps: MachineDeps, buyDeps: BuyDeps, use: string): Prom
   } catch {
     // An unreadable kept answer is no answer.
   }
-  const items = isObj(kept) && typeof kept.fetched_at === 'string' && hoursBetween(kept.fetched_at, deps.now) <= ROUTES_FRESH_HOURS ? kept.items : [];
-  return { items, paid };
+  if (isObj(kept) && typeof kept.fetched_at === 'string' && hoursBetween(kept.fetched_at, deps.now) <= ROUTES_FRESH_HOURS) {
+    return { items: kept.items, market: isObj(kept.market) ? kept.market : null, as_of: typeof kept.as_of === 'string' ? kept.as_of : null, why };
+  }
+  return { items: [], market: null, as_of: null, why };
 }
 
 function dataOf(body: string): { data: unknown; truncated: boolean } {
@@ -493,13 +496,15 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     return spent;
   };
 
-  const routes = await routesFor(deps, buyDeps, chosen.use);
+  const routes = await routesFor(deps, chosen.use);
   const never = new Set([...deps.ownWallets.map((w) => w.toLowerCase()), address, FEE_TO.toLowerCase()]);
   const picks = pickRoutes(routes.items, { network: deps.chain.network, perSource: config.perSource, never, max: config.sources, match: chosen.match });
   if (!picks.length) {
     const spent = settle();
     failed(spent);
-    return done({ acted: true, topic: chosen.topic, bought: 0, spent, note: `no route to call for ${chosen.use} right now` });
+    // Say which it was: the routes list gave no answer at all, or it answered and nothing in it fits this topic.
+    const empty = !Array.isArray(routes.items) || routes.items.length === 0;
+    return done({ acted: true, topic: chosen.topic, bought: 0, spent, note: `no route to call for ${chosen.use} right now${empty && routes.why ? ` (the routes list gave ${routes.why})` : ''}` });
   }
 
   const sources: Record<string, unknown>[] = [];
@@ -513,22 +518,9 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     failed(spent);
     return done({ acted: true, topic: chosen.topic, bought: 0, spent, note: `no seller answered for ${chosen.topic}` });
   }
-  // The market context for this use (who sells it and what a call typically costs), from the origin's
-  // paid market report: the one thing the machine pays makememoneynomistakes.ai for besides its routes.
-  let context: Record<string, unknown> | null = null;
-  if (config.payForContext && !deps.originToken) {
-    const got = await buy(buyDeps, `${deps.origin}/api/v1/directory/market`, { payTo: FEE_TO.toLowerCase(), amount: CONTEXT_MAX_UNITS });
-    if (got.ok) {
-      try {
-        const json: unknown = JSON.parse(got.body);
-        const uses = isObj(json) && Array.isArray(json.uses) ? json.uses : [];
-        const mine = uses.find((u) => isObj(u) && u.use === chosen.use);
-        if (isObj(mine)) context = { from: new URL(deps.origin).host, as_of: isObj(json) ? json.as_of ?? null : null, cost_usdc: usdcString(got.paid), market: mine };
-      } catch {
-        // No context this time.
-      }
-    }
-  }
+  // The market context for this use (who sells it and what a call typically costs): what the routes
+  // answer carried, at no cost (v3.2). A routes answer without one leaves the bundle without it.
+  const context: Record<string, unknown> | null = routes.market ? { from: new URL(deps.origin).host, as_of: routes.as_of, market: routes.market } : null;
   const spent = settle();
 
   const bundle = (list: Record<string, unknown>[]) =>
@@ -594,8 +586,9 @@ export function machineStatus(state: MachineState, config: MachineConfig, addres
     received_usdc_total: usdc(state.received_units_total),
     limits: { per_source_usdc: usdcString(config.perSource), per_run_usdc: usdcString(config.perRun), sources_per_bundle: config.sources, refresh_hours: config.refreshHours },
     refill: { one_sale_in: config.refillOneIn, until_usdc: usdcString(config.refillBelow), largest_sale_usdc: usdcString(REFILL_MAX_CHARGE_UNITS) },
-    pays_for_routes: config.payForPicks,
-    pays_for_context: config.payForContext,
+    // v3.2: the machine never pays makememoneynomistakes.ai. Both stay in the answer, false, for readers written for v3.0 and v3.1.
+    pays_for_routes: false,
+    pays_for_context: false,
     topics: config.topics.map((t) => {
       const s = state.topics[t.topic];
       return { topic: t.topic, use: t.use, match: t.match, built_at: s?.built_at ?? null, tried_at: s?.tried_at ?? null, to_cover_usdc: s ? usdc(s.cost_units) : null, failed_in_a_row: s?.fails ?? 0, sources: s?.sources ?? 0 };

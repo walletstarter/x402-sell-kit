@@ -15,6 +15,8 @@ export const WALLET_KEY = 'machine:wallet';
 export const MADE_PREFIX = 'machine:wallet:made:';
 /** Topics chosen on the setup page (they win over the MACHINE_TOPICS variable). */
 export const CONFIG_KEY = 'machine:config';
+/** Your own paying wallets, saved on the setup page (v3.2): their reads are never counted as sales, and the machine never pays them. Added to the OWN_WALLETS variable. */
+export const OWN_KEY = 'machine:own-wallets';
 
 export interface WalletRecord {
   v: 1;
@@ -185,4 +187,18 @@ export async function readRecord(store: KeyStore): Promise<{ record: WalletRecor
 export async function savedTopics(store: KeyStore): Promise<string | null> {
   const v = await store.get(CONFIG_KEY, 'json');
   return isObj(v) && v.v === 1 && typeof v.topics === 'string' && v.topics.length <= 4000 ? v.topics : null;
+}
+
+/** What the setup page takes as your own paying wallets: up to 10 addresses, comma- or space-separated. Null when one of them is not an address. */
+export function parseOwnWallets(text: string): string[] | null {
+  const parts = text.split(/[\s,]+/).filter(Boolean);
+  if (parts.length > 10 || parts.some((w) => !/^0x[0-9a-fA-F]{40}$/.test(w))) return null;
+  return [...new Set(parts.map((w) => w.toLowerCase()))];
+}
+
+/** Your own paying wallets as saved on the setup page, lowercase. None saved, or a record that is not ours: an empty list. */
+export async function savedOwnWallets(store: KeyStore): Promise<string[]> {
+  const v = await store.get(OWN_KEY, 'json');
+  if (!isObj(v) || v.v !== 1 || !Array.isArray(v.wallets)) return [];
+  return v.wallets.filter((w): w is string => typeof w === 'string' && /^0x[0-9a-f]{40}$/.test(w)).slice(0, 10);
 }

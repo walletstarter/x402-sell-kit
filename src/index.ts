@@ -12,6 +12,10 @@
 // is made here and kept sealed in your own KV namespace under your SETUP_TOKEN secret
 // (src/keystore.ts). A MACHINE_KEY secret, made by `npm run machine-key`, still works and wins when
 // both exist. The upload token opens none of it.
+// v3.2 (2026-12-22): fewer things to set up. NETWORK = "auto" goes live on Base by itself once your CDP
+// key is set; UPLOAD_TOKEN is optional (a kit without one sells what its machine builds); the setup page
+// tests your CDP key and takes your own paying wallets; and the machine never pays makememoneynomistakes.ai:
+// the one read in twenty is all that site gets.
 // v2 (2026-11-02): one read in twenty is paid to makememoneynomistakes.ai instead of you (the 5% fee;
 // 0% for wallets grandfathered before the effective date), the kit registers itself so your wallet
 // gets a Pathways ledger and a results row, and DISPLAY_NAME labels that row. README, "The fee".
@@ -26,7 +30,7 @@ import { ALLOW_HEADERS, ALLOW_METHODS, allowedOrigins, allowOrigin, EXPOSE_HEADE
 import { DEFAULT_MMNM_ORIGIN, FEE_TO, type FeeTerms, feeTerms, isFeeRead, KIT_VERSION, register } from './fee';
 import { countSale, readCount, salesSince } from './sales';
 import { atomic, topicPrice, topicPriceParam, usdcString } from './price';
-import { addressRecord, CONFIG_KEY, loadRecord, MADE_PREFIX, openKey, readRecord, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
+import { addressRecord, CONFIG_KEY, loadRecord, MADE_PREFIX, openKey, OWN_KEY, parseOwnWallets, readRecord, savedOwnWallets, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
 import { isRefillRead, loadState, machineConfig, machineStatus, parseTopics, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
 import { signedRecipient } from './pay';
 import { setupPage } from './setup-page';
@@ -36,12 +40,13 @@ interface Env {
   BUNDLES: KVNamespace; // your bundles, one key per topic (and the kit's own counters and cached terms)
   PAY_TO: string; // your receiving wallet (public address)
   PRICE_USDC: string; // what one bundle read costs unless the topic has its own (?usdc= on upload, README step 3), e.g. "0.02"
-  NETWORK: string; // "eip155:84532" (Base Sepolia) to test, "eip155:8453" (Base) for real
+  NETWORK: string; // "auto" (v3.2): Base, real money, once your CDP key is set, Base Sepolia until then. Or name one: "eip155:8453" (Base), "eip155:84532" (Base Sepolia)
   DESCRIPTION: string; // one plain line for the Bazaar listing
   FACILITATOR_URL?: string; // testnet default: https://x402.org/facilitator
   CDP_API_KEY_ID?: string; // secret, Base mainnet only: your own CDP key
   CDP_API_KEY_SECRET?: string; // secret, Base mainnet only
-  UPLOAD_TOKEN: string; // secret: a long random string only your agent knows, for uploads
+  NETWORK_AUTO?: string; // never set this: the Worker sets it for itself when NETWORK is "auto" (the setup page says so)
+  UPLOAD_TOKEN?: string; // secret, optional (v3.2): a long random string only your agent knows, for uploads. Without it uploads are off.
   CORS_ORIGINS?: string; // optional: comma-separated web origins whose pages may buy (browser wallets)
   DEFAULT_TOPIC?: string; // optional: the topic a bare GET /bundle serves (each bundle is also sold at /bundle/<topic>; README, step 5)
   OWN_WALLETS?: string; // optional: your own paying wallets, comma-separated; their reads are never counted as sales (README, step 7)
@@ -55,12 +60,10 @@ interface Env {
   MAX_RUN_USDC?: string; // the most one run may spend in all (default 0.10)
   MACHINE_SOURCES?: string; // sources per bundle (default 3)
   REFRESH_HOURS?: string; // a sold topic is refreshed at most this often (default 24)
-  MMNM_PAY?: string; // "false": never pay makememoneynomistakes.ai for routes or context (use its free answer or the last one kept)
-  MMNM_CONTEXT?: string; // "false": no paid market context in bundles
   REFILL_ONE_IN?: string; // one sale in this many goes to the machine wallet while it is low (default 4; "0" = never)
   REFILL_BELOW_USDC?: string; // refills stop once the wallet would hold more than this (default and most: 0.50)
   RPC_URL?: string; // where the wallet's USDC balance is read (default: public RPCs, asked in turn)
-  MMNM_TOKEN?: string; // secret; leave unset. Only a kit run by makememoneynomistakes.ai itself has one: it then never pays that site.
+  MMNM_TOKEN?: string; // secret; leave unset. Only a kit run by makememoneynomistakes.ai itself has one: its routes come from that site's owner route.
 }
 
 interface BundleMeta {
@@ -80,20 +83,40 @@ const MAX_BUNDLE_BYTES = 100_000;
 // refuses to start on one that is not a handler (`wrangler dev` failed on it).
 const DESCRIPTION_MAX = 400;
 
+/** A problem with this kit's own settings: its message says what to change, and is safe to show to anyone. */
+class KitError extends Error {}
+
+/**
+ * One part of a CDP key that could be real. The deploy page may hand over an empty value or a
+ * placeholder for a key you do not have yet: anything under 16 characters is no key.
+ */
+const keyPart = (v: string | undefined): string | null => (typeof v === 'string' && v.trim().length >= 16 ? v.trim() : null);
+const hasCdpKey = (env: Env): boolean => keyPart(env.CDP_API_KEY_ID) !== null && keyPart(env.CDP_API_KEY_SECRET) !== null;
+
+/**
+ * NETWORK = "auto" (v3.2, the default): Base, real money, once both parts of your CDP key are set;
+ * Base Sepolia, test money, until then. So adding the key is all it takes to go live. A NETWORK you
+ * name yourself is used as it is.
+ */
+function withNetwork(env: Env): Env {
+  const named = typeof env.NETWORK === 'string' ? env.NETWORK.trim() : '';
+  if (named !== '' && named.toLowerCase() !== 'auto') return env;
+  return { ...env, NETWORK: hasCdpKey(env) ? 'eip155:8453' : 'eip155:84532', NETWORK_AUTO: '1' };
+}
+
 /** Checks the config; throws with a readable reason so a bad deploy fails loud. */
 function readConfig(env: Env): bigint {
-  if (!ADDRESS.test(env.PAY_TO) || /^0x0{40}$/.test(env.PAY_TO)) throw new Error('PAY_TO must be your 0x wallet address');
-  if (env.PAY_TO.toLowerCase() === FEE_TO.toLowerCase()) throw new Error('PAY_TO must be your own wallet, not the fee address');
+  if (typeof env.PAY_TO !== 'string' || !ADDRESS.test(env.PAY_TO) || /^0x0{40}$/.test(env.PAY_TO)) throw new KitError('PAY_TO must be your 0x wallet address');
+  if (env.PAY_TO.toLowerCase() === FEE_TO.toLowerCase()) throw new KitError('PAY_TO must be your own wallet, not the fee address');
   if (env.NETWORK !== 'eip155:8453' && env.NETWORK !== 'eip155:84532') {
-    throw new Error('NETWORK must be eip155:8453 (Base) or eip155:84532 (Base Sepolia)');
+    throw new KitError('NETWORK must be auto, eip155:8453 (Base) or eip155:84532 (Base Sepolia)');
   }
   const charge = atomic(env.PRICE_USDC);
-  if (!charge) throw new Error('PRICE_USDC must be a positive decimal like "0.02"');
-  if (typeof env.DESCRIPTION !== 'string' || !env.DESCRIPTION.trim()) throw new Error('DESCRIPTION must be one plain line');
+  if (!charge) throw new KitError('PRICE_USDC must be a positive decimal like "0.02"');
+  if (typeof env.DESCRIPTION !== 'string' || !env.DESCRIPTION.trim()) throw new KitError('DESCRIPTION must be one plain line');
   if (env.DESCRIPTION.length > DESCRIPTION_MAX) {
-    throw new Error(`DESCRIPTION is ${env.DESCRIPTION.length} characters; keep it at most ${DESCRIPTION_MAX}: payers echo it back and the facilitator refuses a longer one, so every sale would fail`);
+    throw new KitError(`DESCRIPTION is ${env.DESCRIPTION.length} characters; keep it at most ${DESCRIPTION_MAX}: payers echo it back and the facilitator refuses a longer one, so every sale would fail`);
   }
-  if (!env.UPLOAD_TOKEN || env.UPLOAD_TOKEN.length < 32) throw new Error('Set UPLOAD_TOKEN (32+ random characters) as a Worker secret');
   return charge;
 }
 
@@ -108,12 +131,42 @@ const displayName = (env: Env): string | null => {
 
 function facilitator(env: Env): HTTPFacilitatorClient {
   if (env.NETWORK === 'eip155:8453') {
-    if (!env.CDP_API_KEY_ID || !env.CDP_API_KEY_SECRET) {
-      throw new Error('Base mainnet needs your CDP_API_KEY_ID and CDP_API_KEY_SECRET as Worker secrets');
-    }
-    return new HTTPFacilitatorClient(createFacilitatorConfig(env.CDP_API_KEY_ID, env.CDP_API_KEY_SECRET));
+    const id = keyPart(env.CDP_API_KEY_ID);
+    const secret = keyPart(env.CDP_API_KEY_SECRET);
+    if (id === null || secret === null) throw new KitError('Base mainnet needs your CDP_API_KEY_ID and CDP_API_KEY_SECRET as Worker secrets');
+    return new HTTPFacilitatorClient(createFacilitatorConfig(id, secret));
   }
   return new HTTPFacilitatorClient({ url: env.FACILITATOR_URL || 'https://x402.org/facilitator' });
+}
+
+/**
+ * Whether the CDP facilitator takes this kit's key (v3.2): the same question the paywall asks before
+ * its first sale, asked on the setup page so a bad key is found there and not by a buyer. Null: the
+ * key works. A string: why not, with the key's own text taken out. Asked at most once a minute per
+ * isolate and key; never asked on Base Sepolia, whose facilitator needs no key.
+ */
+let keyChecked: { at: number; id: string; why: string | null } | null = null;
+async function cdpKeyProblem(env: Env): Promise<string | null> {
+  const id = keyPart(env.CDP_API_KEY_ID) ?? '';
+  const now = Date.now();
+  if (keyChecked && keyChecked.id === id && now - keyChecked.at < 60_000) return keyChecked.why;
+  let why: string | null = null;
+  try {
+    // The client's own call for what the facilitator supports: it carries the key, so a refused key fails here.
+    const client = facilitator(env) as unknown as { getSupported?: () => Promise<unknown> };
+    if (typeof client.getSupported === 'function') {
+      await Promise.race([
+        client.getSupported(),
+        new Promise((_, no) => setTimeout(() => no(new Error('Coinbase did not answer within 12 seconds. Reload to ask again.')), 12_000)),
+      ]);
+    }
+  } catch (e) {
+    let text = e instanceof Error && e.message ? e.message : 'the facilitator refused it';
+    for (const part of [keyPart(env.CDP_API_KEY_SECRET), keyPart(env.CDP_API_KEY_ID)]) if (part) text = text.split(part).join('[your key]');
+    why = text.replace(/\s+/g, ' ').slice(0, 300);
+  }
+  keyChecked = { at: now, id, why };
+  return why;
 }
 
 /** Constant-time comparison for the upload token. */
@@ -122,6 +175,21 @@ function sameToken(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+/**
+ * The gate on uploads, /stats and taking a topic off sale. UPLOAD_TOKEN is optional since v3.2: a kit
+ * without one (32 or more characters) sells only what its machine builds, and these routes say so
+ * before any token is compared, so no request can pass on a token that is not there.
+ */
+const uploadsOn = (env: Env): boolean => typeof env.UPLOAD_TOKEN === 'string' && env.UPLOAD_TOKEN.length >= 32;
+function uploadGate(c: Context<App>): Response | null {
+  const token = c.env.UPLOAD_TOKEN;
+  if (!uploadsOn(c.env) || token === undefined) {
+    return c.json({ error: 'Uploads are off on this kit: it has no UPLOAD_TOKEN secret. To upload bundles yourself, add one (32 or more random characters): Cloudflare dashboard > your Worker > Settings > Variables and Secrets.' }, 503);
+  }
+  if (!sameToken(c.req.header('Authorization') ?? '', `Bearer ${token}`)) return c.json({ error: 'unauthorized' }, 401);
+  return null;
 }
 
 /**
@@ -144,14 +212,32 @@ async function machineOf(env: Env): Promise<{ address: string } | null> {
 /**
  * The machine's settings. Topics saved on the setup page win over the MACHINE_TOPICS variable (read at
  * most once a minute per isolate). If the saved topics cannot be read this throws: nobody falls back
- * to the variable's list by accident. A kit that holds MMNM_TOKEN is the site's own and never pays the site.
+ * to the variable's list by accident.
  */
 let knownTopics: { at: number; text: string | null } | null = null;
 async function machineCfg(env: Env) {
   const now = Date.now();
   if (!knownTopics || now - knownTopics.at > 60_000) knownTopics = { at: now, text: await savedTopics(env.BUNDLES) };
-  const base = machineConfig(knownTopics.text !== null ? { ...env, MACHINE_TOPICS: knownTopics.text } : env);
-  return { ...base, ...(env.MMNM_TOKEN?.trim() ? { payForPicks: false, payForContext: false } : {}) };
+  return machineConfig(knownTopics.text !== null ? { ...env, MACHINE_TOPICS: knownTopics.text } : env);
+}
+
+/**
+ * Your own paying wallets: the OWN_WALLETS variable plus the ones saved on the setup page (v3.2; read
+ * at most once a minute per isolate). Their reads are never counted as sales and the machine never
+ * pays them. If the saved list cannot be read, the variable's alone is used: a sale never waits on it.
+ */
+let knownOwn: { at: number; list: string[] } | null = null;
+async function ownWallets(env: Env): Promise<string[]> {
+  const now = Date.now();
+  if (!knownOwn || now - knownOwn.at > 60_000) {
+    try {
+      knownOwn = { at: now, list: await savedOwnWallets(env.BUNDLES) };
+    } catch {
+      knownOwn = { at: now - 50_000, list: knownOwn?.list ?? [] }; // asked again in ten seconds
+    }
+  }
+  const named = (env.OWN_WALLETS ?? '').split(',').map((w) => w.trim()).filter(Boolean);
+  return [...new Set([...named, ...knownOwn.list])];
 }
 /** Where the wallet's balance is read: your RPC_URL alone when you set one, else public RPCs that answer a Worker, asked in turn. */
 const rpcOf = (env: Env): readonly string[] => {
@@ -304,7 +390,8 @@ app.get('/', async (c) => {
 // Bearer UPLOAD_TOKEN. `npm run refresh-check` reads it.
 app.get('/stats', async (c) => {
   readConfig(c.env);
-  if (!sameToken(c.req.header('Authorization') ?? '', `Bearer ${c.env.UPLOAD_TOKEN}`)) return c.json({ error: 'unauthorized' }, 401);
+  const no = uploadGate(c);
+  if (no) return no;
   const list = await c.env.BUNDLES.list<BundleMeta>();
   const topics = [];
   for (const k of list.keys.filter((k) => TOPIC.test(k.name))) {
@@ -417,11 +504,24 @@ app.get('/machine/setup/state', async (c) => {
     : sealedAside
       ? 'A wallet is stored here that this SETUP_TOKEN cannot open: the token changed since it was made, or its record was altered. The machine is off until you retire it and make a new one.'
       : null;
+  const live = env.NETWORK === 'eip155:8453';
+  const keyed = hasCdpKey(env);
   return c.json({
     kit_version: KIT_VERSION,
     network: env.NETWORK,
-    checks: { config, real_money: env.NETWORK === 'eip155:8453', cdp_keys: Boolean(env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET), list_cors: allowedOrigins(env.CORS_ORIGINS).includes(listPage(env)) },
+    network_auto: env.NETWORK_AUTO === '1',
+    checks: {
+      config,
+      real_money: live,
+      cdp_keys: keyed,
+      // v3.2: the key is tried, not only found. null = it works (or there is none to try); a string = why the facilitator will not take it.
+      cdp_error: live && keyed ? await cdpKeyProblem(env) : null,
+      list_cors: allowedOrigins(env.CORS_ORIGINS).includes(listPage(env)),
+      uploads: uploadsOn(env),
+    },
     list_page: listPage(env),
+    own_wallets: await savedOwnWallets(env.BUNDLES).catch(() => []),
+    own_wallets_named: (env.OWN_WALLETS ?? '').split(',').map((w) => w.trim()).filter(Boolean),
     wallet,
     can_make: !env.MACHINE_KEY, // a MACHINE_KEY kit's wallet is its secret: none is made here
     // What POST /machine/setup/wallet must be told to replace, when a wallet is stored: its address, or "unreadable".
@@ -501,6 +601,22 @@ app.put('/machine/setup/topics', async (c) => {
   return c.json({ topics: parsed, left_alone });
 });
 
+// Saves your own paying wallets (v3.2): the wallets you pay listings or tests from. Their reads are
+// never counted as sales, and the machine never pays them. They add to the OWN_WALLETS variable; an
+// empty list clears what was saved here.
+app.put('/machine/setup/own', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const body: unknown = await c.req.json().catch(() => null);
+  const text = typeof body === 'object' && body !== null && typeof (body as Record<string, unknown>).wallets === 'string' ? ((body as Record<string, unknown>).wallets as string) : null;
+  const wallets = text === null || text.length > 1000 ? null : parseOwnWallets(text);
+  if (wallets === null) return c.json({ error: 'send {"wallets": "0x..., 0x..."}: up to 10 wallet addresses, each 0x and 40 hex characters' }, 400);
+  if (wallets.length) await c.env.BUNDLES.put(OWN_KEY, JSON.stringify({ v: 1, wallets, saved_at: new Date().toISOString() }));
+  else await c.env.BUNDLES.delete(OWN_KEY);
+  knownOwn = null;
+  return c.json({ wallets });
+});
+
 // One run now, by the same rules as the hourly one (it builds only what is due). A run that started
 // less than a minute ago, by this button or by the clock, makes this one stand down.
 app.post('/machine/setup/run', async (c) => {
@@ -514,8 +630,8 @@ app.post('/machine/setup/run', async (c) => {
 // Yours only: your agent uploads a bundle it assembled. Bearer UPLOAD_TOKEN.
 app.put('/upload/:topic', async (c) => {
   readConfig(c.env);
-  const auth = c.req.header('Authorization') ?? '';
-  if (!sameToken(auth, `Bearer ${c.env.UPLOAD_TOKEN}`)) return c.json({ error: 'unauthorized' }, 401);
+  const no = uploadGate(c);
+  if (no) return no;
   const topic = c.req.param('topic');
   if (!TOPIC.test(topic)) return c.json({ error: 'topic: 1-64 of a-z, 0-9 and -' }, 400);
   const text = await c.req.text();
@@ -545,7 +661,8 @@ app.put('/upload/:topic', async (c) => {
 // one-in-20 fee is decided from it, so a topic deleted and uploaded again carries on where it was.
 app.delete('/upload/:topic', async (c) => {
   readConfig(c.env);
-  if (!sameToken(c.req.header('Authorization') ?? '', `Bearer ${c.env.UPLOAD_TOKEN}`)) return c.json({ error: 'unauthorized' }, 401);
+  const no = uploadGate(c);
+  if (no) return no;
   const topic = c.req.param('topic');
   if (!TOPIC.test(topic)) return c.json({ error: 'topic: 1-64 of a-z, 0-9 and -' }, 400);
   if ((await c.env.BUNDLES.get(topic)) === null) return c.json({ error: 'unknown topic' }, 404);
@@ -589,15 +706,29 @@ async function paid(c: Context<App>, next: Next, topic: string, route: 'GET /bun
     }
   }
   const paywall = paywallFor(c.env, route, topic, feeRead ? FEE_TO : refillRead && machine ? machine.address : c.env.PAY_TO, charge);
-  const res = await paywall(c, next);
-  if (res && !c.finalized) c.res = res; // what Hono does with a returned Response
+  // A paywall that cannot start (a CDP key the facilitator refuses, a facilitator that is down) answers
+  // an unpaid request with a bare server error, or throws. Nobody was charged: say so, and where the
+  // owner looks. A request that carries a payment is left exactly as the paywall answered it.
+  const unpaid = c.req.header('PAYMENT-SIGNATURE') === undefined && c.req.header('X-PAYMENT') === undefined;
+  let threw = false;
+  try {
+    const res = await paywall(c, next);
+    if (res && !c.finalized) c.res = res; // what Hono does with a returned Response
+  } catch (e) {
+    if (!unpaid) throw e;
+    console.error(e);
+    threw = true;
+  }
+  if (unpaid && (threw || c.res.status >= 500)) {
+    c.res = c.json({ error: 'This kit cannot take payments right now, so nothing was charged. Its owner can see why at /machine/setup on this Worker.' }, 503);
+  }
   // A failed settlement is answered with a fresh Response that carries none of the headers set
   // above (src/cors.ts): put the allowed origin back, or a browser buyer sees "Failed to fetch".
   keepCors(c.res.headers, c.req.header('Origin'), allowedOrigins(c.env.CORS_ORIGINS));
   // Count the sale only once it settled: a 200 carrying the facilitator's receipt.
   const receipt = c.res.headers.get('PAYMENT-RESPONSE');
   if (c.res.status === 200 && receipt) {
-    c.executionCtx.waitUntil(countSale(c.env.BUNDLES, topic, receipt, c.env.OWN_WALLETS, new Date(), feeRead));
+    c.executionCtx.waitUntil(ownWallets(c.env).then((own) => countSale(c.env.BUNDLES, topic, receipt, own.join(','), new Date(), feeRead)));
     c.executionCtx.waitUntil(register(c.env.BUNDLES, new URL(c.req.url).origin, mmnmOrigin(c.env)));
   }
 }
@@ -650,7 +781,7 @@ async function tick(env: Env): Promise<string> {
       ...(onRecord ? { expectAddress: onRecord.address } : {}),
       chain,
       rpcUrl: rpcOf(env),
-      ownWallets: [env.PAY_TO, ...(env.OWN_WALLETS ?? '').split(',').map((w) => w.trim()).filter(Boolean)],
+      ownWallets: [env.PAY_TO, ...(await ownWallets(env))],
       origin: mmnmOrigin(env),
       ...(env.MMNM_TOKEN?.trim() ? { originToken: env.MMNM_TOKEN.trim() } : {}),
       config: await machineCfg(env),
@@ -672,7 +803,15 @@ async function tick(env: Env): Promise<string> {
   return note;
 }
 
+// A problem with the kit's own settings is answered in words (they say what to change, and hold no
+// secret); anything else is logged and answered plainly, never with a blank page.
+app.onError((err, c) => {
+  console.error(err);
+  return c.json({ error: err instanceof KitError ? err.message : 'This kit hit an error and could not answer. Its owner can check /machine/setup on this Worker.' }, 500);
+});
+
+// Every request and every tick sees the network already settled (NETWORK = "auto", above).
 export default {
-  fetch: app.fetch,
-  scheduled: (_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) => ctx.waitUntil(tick(env)),
+  fetch: (request: Request, env: Env, ctx: Parameters<typeof app.fetch>[2]) => app.fetch(request, withNetwork(env), ctx),
+  scheduled: (_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) => ctx.waitUntil(tick(withNetwork(env))),
 };

@@ -1,4 +1,5 @@
-// Sell kit v3.1: GET /machine/setup, the machine's setup page (README, step 9). Served by YOUR Worker
+// Sell kit v3.1 (v3.2: the CDP key is tried, and your own paying wallets are saved here): GET /machine/setup,
+// the machine's setup page (README, step 9). Served by YOUR Worker
 // to YOUR browser: the setup token you type goes from this page to this Worker and nowhere else. No
 // outside script, font or image; the script runs under a one-time nonce. Everything it shows comes
 // from this Worker's own /machine/setup/* routes and is written as text, never as markup.
@@ -29,7 +30,7 @@ button:disabled{opacity:.5;cursor:default}
 #msg{position:fixed;left:12px;right:12px;bottom:12px;z-index:5;max-width:696px;margin:0 auto;padding:10px 14px;border-radius:10px;background:var(--fg);color:var(--bg);font-size:14px;box-shadow:0 6px 24px rgba(0,0,0,.25);cursor:pointer}
 #msg.bad{background:var(--bad);color:var(--bg)}
 #msg:empty{display:none}
-#token{width:100%}
+#token,#own{width:100%}
 code{font:14px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
 a{color:inherit}
 .ok{color:var(--ok)}.bad{color:var(--bad)}
@@ -78,9 +79,18 @@ function show(s){
   $('gate').hidden=true;
   var list=$('checklist');list.textContent='';
   check(list,!s.checks.config,s.checks.config||'The kit\\'s settings are in order.');
-  check(list,s.checks.real_money,s.checks.real_money?'This kit is on Base (real money).':'This kit is on Base Sepolia (test money). The machine only finds sellers on Base. To switch without a terminal: in your copy of the kit on GitHub, edit wrangler.toml so NETWORK is "eip155:8453" and commit; Cloudflare deploys it again by itself. Then add your CDP key (README, step 4).');
-  if(s.checks.real_money)check(list,s.checks.cdp_keys,s.checks.cdp_keys?'Your CDP key is set, so sales can settle.':'Add your CDP key as two secrets, CDP_API_KEY_ID and CDP_API_KEY_SECRET: Cloudflare dashboard, Workers & Pages, this Worker, Settings, Variables and Secrets, Add (type Secret), then Deploy. Without it no sale settles.');
-  check(list,s.checks.list_cors,s.checks.list_cors?'A topic can be listed in the x402 Bazaar from a browser.':'To list a topic in the x402 Bazaar from a browser, CORS_ORIGINS must name '+s.list_page+': take the # off that line in wrangler.toml in your copy on GitHub (README, step 5).');
+  var keyHow='make an API key in your Coinbase Developer Platform account and add its two parts as secrets, CDP_API_KEY_ID and CDP_API_KEY_SECRET: Cloudflare dashboard, Workers & Pages, this Worker, Settings, Variables and Secrets, Add (type Secret), then Deploy.';
+  if(s.checks.real_money){
+    check(list,true,'This kit is on Base (real money).');
+    if(!s.checks.cdp_keys)check(list,false,'It has no CDP key, so no sale can settle. To fix it, '+keyHow);
+    else if(s.checks.cdp_error)check(list,false,'Coinbase did not accept your CDP key, so no sale can settle. It said: '+String(s.checks.cdp_error).replace(/[.\\s]+$/,'')+'. Check that both parts were pasted whole, then add them again as secrets and Deploy.');
+    else check(list,true,'Your CDP key works: Coinbase accepted it.');
+  }else if(s.network_auto){
+    check(list,false,'This kit is on Base Sepolia (test money), and the machine only finds sellers on Base. It goes live on Base by itself once it has your CDP key, without a terminal: '+keyHow);
+  }else{
+    check(list,false,'This kit is on Base Sepolia (test money), and the machine only finds sellers on Base. Its wrangler.toml names that network. To switch without a terminal: in your copy of the kit on GitHub, edit wrangler.toml so NETWORK is "auto" and commit; Cloudflare deploys it again by itself. Then '+keyHow);
+  }
+  check(list,s.checks.list_cors,s.checks.list_cors?'A topic can be listed in the x402 Bazaar from a browser.':'To list a topic in the x402 Bazaar from a browser, CORS_ORIGINS must name '+s.list_page+': set that line in wrangler.toml in your copy on GitHub (README, step 5).');
   $('listlink').href=s.list_page+'/?kit='+encodeURIComponent(location.origin);
   $('checks').hidden=false;
   var w=s.wallet;
@@ -108,6 +118,10 @@ function show(s){
     body.appendChild(tr);
   }
   $('run').hidden=!w;
+  $('own').value=(s.own_wallets||[]).join(', ');
+  var named=s.own_wallets_named||[];
+  if(named.length){$('ownnamed').textContent='Also named in the OWN_WALLETS variable: '+named.join(', ');$('ownnamed').hidden=false}else{$('ownnamed').hidden=true}
+  $('list').hidden=!w;
 }
 function load(){
   lock(true);say('Reading...');
@@ -149,6 +163,16 @@ $('save').addEventListener('click',function(){
     load().then(function(){say(alone.length?'Saved. Left alone, because you uploaded a bundle with that name yourself: '+alone.join(', ')+'. Give the topic another name.':'Saved.',alone.length>0)});
   }).catch(function(){lock(false);say('This kit could not be reached.',true)});
 });
+$('ownsave').addEventListener('click',function(){
+  if(busy)return;lock(true);say('Saving...');
+  call('PUT','/machine/setup/own',{wallets:$('own').value}).then(function(r){
+    lock(false);
+    if(r.status!==200){say(r.json.error||'The wallet was not saved ('+r.status+').',true);return}
+    var saved=r.json.wallets||[];
+    $('own').value=saved.join(', ');
+    say(saved.length?'Saved. Payments from it will not count as sales.':'Cleared.');
+  }).catch(function(){lock(false);say('This kit could not be reached.',true)});
+});
 $('runnow').addEventListener('click',function(){
   if(busy)return;lock(true);say('Running once. This can take a minute...');
   call('POST','/machine/setup/run').then(function(r){
@@ -178,7 +202,7 @@ export function setupPage(nonce: string): string {
 
 <section id="gate">
 <h2>Your setup token</h2>
-<p class="dim">The SETUP_TOKEN secret on this Worker: 32 or more random characters. It is not the upload token, and it is not for an agent.</p>
+<p class="dim">The SETUP_TOKEN secret on this Worker: 32 or more random characters. It is not an upload token, and it is not for an agent.</p>
 <div class="row"><input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="setup token"></div>
 <div class="row"><button id="open" class="go" type="button">Open</button></div>
 </section>
@@ -230,8 +254,17 @@ export function setupPage(nonce: string): string {
 <p>It runs by itself at 23 minutes past each hour: one topic a run, and a topic is refreshed only after its own sales covered its last build.</p>
 <div class="row"><button id="runnow" type="button">Run once now</button></div>
 <table><thead><tr><th>Topic</th><th>Built</th><th>Sources</th><th>To cover</th></tr></thead><tbody id="built"></tbody></table>
-<p class="dim">A built topic reaches the x402 Bazaar after its first sale. To pay that first read yourself, once, from a browser wallet: <a id="listlink" rel="noopener">open the listing page</a> (on a phone, inside your wallet app's own browser).</p>
 <p class="dim">Anyone can read the same status at /machine. It never shows the key.</p>
+</section>
+
+<section id="list" hidden>
+<h2>4. Get a topic listed</h2>
+<p>A built topic reaches the x402 Bazaar after its first sale. You can pay that first read yourself, once: one read's cost, from a wallet of yours to your own receiving wallet.</p>
+<p class="dim">The wallet you pay from must not be your receiving wallet. Save its address here and its payments never count as sales. Several: separate them with commas.</p>
+<div class="row"><input id="own" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x... the wallet you pay listings from"></div>
+<p class="dim" id="ownnamed" hidden></p>
+<div class="row"><button id="ownsave" type="button">Save this wallet</button></div>
+<p><a id="listlink" rel="noopener">Open the listing page</a> <span class="dim">(on a phone, inside your wallet app's own browser).</span></p>
 </section>
 </main>
 <script nonce="${nonce}">${SCRIPT}</script>

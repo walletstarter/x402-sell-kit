@@ -9,7 +9,8 @@ As deployed it is receive-only: it holds no wallet and signs nothing. Your agent
 already does (for example an Open Commerce Pathways session, each payment signed in its own
 wallet), turns them into something worth reading, and uploads the result. **New in v3 (2026-12-21),
 optional: give it its own small wallet and it assembles, refreshes and refills by itself (step 9).** Every buyer read after
-that is income at no extra input cost. makememoneynomistakes.ai never sees your secrets and never
+that is income at no extra input cost. **v3.2 (2026-12-22): fewer things to set up, and the one read in
+20 below is the only thing makememoneynomistakes.ai is paid** ("What changed in v3.2", at the end). makememoneynomistakes.ai never sees your secrets and never
 holds your money. **Sell kit v2 (2026-11-02) pays it a 5% fee: one bundle read in every 20 goes to
 its address instead of yours**, at the same cost to the buyer, with the same single signature per
 read; wallets grandfathered before that date pay nothing ("The fee", below). In return your wallet
@@ -25,25 +26,33 @@ Base Sepolia before real money.
 ## One click
 
 The button above copies this repository into your own GitHub account, creates the KV namespace
-for your bundles, asks for your receiving wallet (`PAY_TO`), an upload token (`UPLOAD_TOKEN`) and a
-setup token (`SETUP_TOKEN`, for step 9), and deploys the Worker on your Cloudflare account on Base Sepolia. From then on every push to your
-copy redeploys it. Then upload a bundle (step 3) and, when you are ready for real money, set
-`NETWORK` to Base and add your own CDP key (step 4). To let it run by itself after that, open
-`/machine/setup` on your Worker (step 9): no terminal needed. Nothing of ours is in the loop: the
-Worker, the wallet and the secrets are yours. By hand instead: steps 2 to 4.
+for your bundles, and asks for four things on one page, each with a line that says what it is: your
+receiving wallet (`PAY_TO`), a setup token (`SETUP_TOKEN`, for step 9) and the two parts of your own
+CDP key (`CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`). The other fields on that page are filled in already:
+leave them. With the key, the Worker is live on Base, real money, as soon as it deploys; without it
+(leave both empty, or type `later`) it starts on Base Sepolia, test money, and goes live by itself the
+day you add the key (step 4). From then on every push to your copy redeploys it. To let it run by
+itself, open `/machine/setup` on your Worker (step 9): no terminal and no file to edit. Nothing of
+ours is in the loop: the Worker, the wallet and the secrets are yours. By hand instead: steps 2 to 4.
 
 ## What you need
 
-- A Cloudflare account (Workers Free is enough to start) and Node 20+.
+- A Cloudflare account (Workers Free is enough to start), and a GitHub or GitLab account for the
+  button. Node 20+ only if you work from a terminal.
 - **Receiving wallet** (`PAY_TO`): its public address only. This is your income. The deploy page
   asks for it; by hand it is `npx wrangler secret put PAY_TO` (a public address kept like a secret
   only so the one-click flow can ask for it).
-- **Upload token** (`UPLOAD_TOKEN`): 32+ random characters, a Worker secret only your agent knows.
-- **Setup token** (`SETUP_TOKEN`, only for the machine, step 9): 32+ random characters, a Worker
+- **Setup token** (`SETUP_TOKEN`, for the machine, step 9): 32+ random characters, a Worker
   secret only YOU know. It opens the machine's setup page and seals its wallet. Not for an agent.
-- For Base mainnet only: your own CDP API key (`CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`) from the
+  On a phone, a password manager's generator does it; a suggested strong password pasted twice is
+  long enough.
+- For Base, real money: your own CDP API key (`CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`) from the
   Coinbase Developer Platform, for the CDP facilitator. Base Sepolia uses the public
   `https://x402.org/facilitator` with no key.
+- **Upload token** (`UPLOAD_TOKEN`), optional since v3.2: 32+ random characters, a Worker secret
+  only your agent knows, for uploading bundles yourself (step 3). A kit without one sells what its
+  machine builds, and its upload routes answer that uploads are off. Add it when you want it:
+  `npx wrangler secret put UPLOAD_TOKEN`, or in the Cloudflare dashboard.
 
 ## 1. Pick what to bundle
 
@@ -70,9 +79,13 @@ npx wrangler deploy
 ```
 
 Paste the KV id into `wrangler.toml` first. For local runs, copy `.dev.vars.example` to
-`.dev.vars`, fill in `PAY_TO` and `UPLOAD_TOKEN` (never commit it) and run `npm run dev`.
+`.dev.vars`, fill in `PAY_TO` (and `UPLOAD_TOKEN` if you will upload; never commit the file) and run
+`npm run dev`. With no CDP key set, `NETWORK = "auto"` keeps the kit on Base Sepolia.
 
 ## 3. Upload a bundle
+
+Uploading needs the `UPLOAD_TOKEN` secret (optional since v3.2; without it this route answers 503
+and says so). A kit that only runs the machine (step 9) can skip this step.
 
 ```
 curl -X PUT "https://<your-worker>.workers.dev/upload/base-usdc-daily" -H "Authorization: Bearer <UPLOAD_TOKEN>" -H "Content-Type: application/json" --data-binary "@bundle.json"
@@ -92,35 +105,36 @@ Test: `curl -i "https://<your-worker>.workers.dev/bundle/base-usdc-daily"` answe
 with a `PAYMENT-REQUIRED` header. Pay it with any x402 v2 client using test USDC. Unknown topics
 answer 404 before any payment, and a payment settles only when the bundle is served.
 
-Browser buyers (optional): a web page paying from the visitor's own wallet, such as
-`https://app.makememoneynomistakes.ai`, needs CORS. Set `CORS_ORIGINS` to the page origins you
-allow, comma-separated; `/bundle` then lets them send `PAYMENT-SIGNATURE` and read
+Browser buyers: a web page paying from the visitor's own wallet, such as
+`https://app.makememoneynomistakes.ai`, needs CORS. `CORS_ORIGINS` is the page origins you
+allow, comma-separated (since v3.2 the kit's `wrangler.toml` names that one page, so step 5 works
+from a browser as deployed; empty the line to allow none); `/bundle` then lets them send `PAYMENT-SIGNATURE` and read
 `PAYMENT-REQUIRED` / `PAYMENT-RESPONSE`, on every answer including a failed settlement (`src/cors.ts`
 puts the headers back after the paywall, which otherwise drops them on that path). The same origins
 may read `GET /` and upload with `PUT /upload/<topic>`: that is how the hosted earn page at
 `https://app.makememoneynomistakes.ai` uploads a run's bundle to your kit with the token you type
 there (it travels from your browser to this Worker, never through them) and pays your listing once.
-Unset, there is no CORS and agents work as before.
+Unset or empty, there is no CORS and agents work as before.
 
 ## 4. Go live on Base
 
-Without a terminal (a kit made with the button above):
+Going live is adding your own CDP key. `NETWORK = "auto"` (the kit's default since v3.2) puts the
+Worker on Base, real money, whenever both parts of the key are set, and on Base Sepolia, test money,
+until then. There is no file to edit.
 
-1. In your copy of this repository on GitHub, open `wrangler.toml`, select the pencil, change
-   `NETWORK = "eip155:84532"` to `NETWORK = "eip155:8453"` and commit. Cloudflare builds and
-   deploys your copy again by itself. While you are in that file, for step 5 from a browser: take
-   the `#` off the `CORS_ORIGINS = "https://app.makememoneynomistakes.ai"` line, and set
-   `OWN_WALLETS` to the wallet you will pay your listings from.
-2. Make an API key in your own Coinbase Developer Platform account, then add its two parts as
-   secrets: Cloudflare dashboard > Workers & Pages > your Worker > Settings > Variables and
-   Secrets > Add, type Secret, once for `CDP_API_KEY_ID` and once for `CDP_API_KEY_SECRET`, then
-   Deploy.
+Without a terminal: make an API key in your own Coinbase Developer Platform account, then add its
+two parts as secrets, either on the Deploy to Cloudflare page when you first deploy, or later in the
+Cloudflare dashboard > Workers & Pages > your Worker > Settings > Variables and Secrets > Add, type
+Secret, once for `CDP_API_KEY_ID` and once for `CDP_API_KEY_SECRET`, then Deploy.
 
-From a terminal instead:
+From a terminal instead: `npx wrangler secret put CDP_API_KEY_ID` and
+`npx wrangler secret put CDP_API_KEY_SECRET` (your key).
 
-1. `NETWORK = "eip155:8453"` in `wrangler.toml`.
-2. `npx wrangler secret put CDP_API_KEY_ID` and `npx wrangler secret put CDP_API_KEY_SECRET` (your key).
-3. `npx wrangler deploy`.
+Check it: the machine's setup page (step 9) tries the key against the facilitator and says whether
+Coinbase accepted it, in Coinbase's own words when it did not. A key that is set but wrong would
+otherwise only show when a buyer tried to pay. To stay on one network whatever keys are set, name it:
+`NETWORK = "eip155:84532"` (Base Sepolia) or `NETWORK = "eip155:8453"` (Base) in `wrangler.toml`. A
+kit deployed before v3.2 names Base Sepolia there: change that line to `"auto"`.
 
 ## 5. List it in the x402 Bazaar
 
@@ -131,9 +145,14 @@ Without a terminal: open `https://app.makememoneynomistakes.ai/?kit=https://<you
 in a browser that has a wallet (on a phone, your wallet app's own browser). Connect the wallet,
 select "Read my kit's topics", pick the topic and pay its listing: one read's cost, from that wallet
 to your `PAY_TO`, signed in your wallet. It works for a topic the machine built as for one you
-uploaded. The page can reach your kit only when `CORS_ORIGINS` names it (step 4), the wallet you
-pay from must not be `PAY_TO` itself, and no fee goes to makememoneynomistakes.ai for it. The
-machine's setup page (step 9) links there with your kit already named.
+uploaded. The page can reach your kit only when `CORS_ORIGINS` names it (the kit's `wrangler.toml`
+does since v3.2), the wallet you pay from must not be `PAY_TO` itself, and no fee goes to
+makememoneynomistakes.ai for it. The machine's setup page (step 9) links there with your kit already
+named, and takes the address of the wallet you pay from, so that payment is never counted as a sale.
+
+This listing payment is the one time you pay your own `PAY_TO` on purpose: the Bazaar lists a route
+only after a settled payment, so the first one is yours. It is money in a circle and never income
+(step 6); that is why the paying wallet is named as your own.
 Keep `DESCRIPTION` one plain line that describes the endpoint; the Bazaar screens out text that
 instructs agents. Keep it at most 400 characters: every payer echoes it back inside its payment, and
 the CDP facilitator refuses the payment outright when a route's text passes about 510 characters
@@ -169,7 +188,9 @@ The ledger scans Base USDC transfers to and from the wallet onchain (about every
 **Income is inbound x402 (EIP-3009) payments only**: plain transfers in, such as deposits from your
 own wallets, show as `deposits_usdc`, never income. "Profit" appears only when the ledger's net is
 positive and its coverage is current. Paying your own `PAY_TO` from your own wallets is money in a
-circle, not income: don't.
+circle, not income: don't, with one exception. A topic's listing payment (step 5) has to come from
+you, once per topic. Name the wallet you pay it from as your own (the setup page, or `OWN_WALLETS`)
+and it is never counted as a sale.
 
 ## The fee (v2)
 
@@ -199,7 +220,8 @@ and the bundle stays on sale as it is.
 
 The Worker counts settled sales per topic: a sale counts only after the payment settled and the
 bundle was served. Reads paid by your own wallets, such as tests and listing payments, never
-count once you list those wallets in `OWN_WALLETS` in `wrangler.toml`. The count is private:
+count once those wallets are named as yours: saved on the machine's setup page (step 9), or
+listed in `OWN_WALLETS` in `wrangler.toml`. The count is private:
 `GET /stats` with your upload token. Uploading a topic again starts its count over.
 
 To apply the rule, copy `refresh-costs.example.json` to `refresh-costs.json` and set what one
@@ -273,16 +295,19 @@ The rules that keep it from costing you, none of them a setting you can loosen p
   To hand an existing topic to the machine, take your bundle off sale first (step 8): the route and
   its sales count carry on.
 
-What it pays makememoneynomistakes.ai, besides the fee on sales above: its routes answer when the free
-one for the day is used up (0.002 USDC), and the market context each build carries (0.01 USDC).
-`MMNM_PAY = "false"` turns both off: it then uses the free answer, or the last one it kept.
+What it pays makememoneynomistakes.ai: nothing besides the fee on sales above. Since v3.2 its routes
+answer, and the market context a bundle carries, are free for kits (24 answers a day for each kit),
+and the machine never signs a payment to that site's address. If the routes list does not answer,
+the run's note says what it gave ("HTTP 402", "no answer") and the last answer kept is used for up to
+a day.
 
 ### Start it without a terminal (v3.1)
 
 Give the Worker a `SETUP_TOKEN` secret: 32 or more random characters (generate them, do not type a
 phrase). The one-click page asks for it; later it is Cloudflare dashboard > your Worker > Settings >
 Variables and Secrets. Then open `https://<your-worker>.workers.dev/machine/setup` in a browser and
-enter it. The page is served by your own Worker: the token goes to it and nowhere else.
+enter it. The page is served by your own Worker: the token goes to it and nowhere else. Its first
+box says what is still missing, and (v3.2) whether Coinbase accepted your CDP key.
 
 1. **Make the machine wallet.** The Worker makes the key itself and keeps it sealed in your own KV
    namespace, under a key derived from your `SETUP_TOKEN`: whoever reads the namespace without that
@@ -291,6 +316,8 @@ enter it. The page is served by your own Worker: the token goes to it and nowher
 2. **Send it at most 1 USDC** on Base (0.50 is plenty; it needs no ETH).
 3. **Choose topics**, or take the starter three, and save. Topics saved there win over `MACHINE_TOPICS`.
 4. It runs at 23 minutes past each hour. "Run once now" does one run on the spot, by the same rules.
+5. **Get a topic listed** (v3.2): save the address of the wallet you will pay listings from, then
+   follow the page's link to the listing page (step 5 above). That wallet's payments never count as sales.
 
 Know three things first. `SETUP_TOKEN` is not the upload token: the upload token, the one your
 agent holds, opens nothing on that page. Whoever does have `SETUP_TOKEN` can do everything on it,
@@ -299,7 +326,7 @@ of your sales: treat it like access to the Worker itself, and never give it to a
 changing `SETUP_TOKEN` retires the wallet (its sealed key can no longer be opened): retire it on the
 page and make a new one. Every sealed key stays in your namespace under its own name, so nothing is
 destroyed, but only the token that sealed it opens it. The machine only finds sellers on Base, so
-the kit must be on `NETWORK = "eip155:8453"` with your CDP key (step 4); the page says what is
+the kit needs your CDP key (step 4), which is also what puts it on Base; the page says what is
 still missing.
 
 ### From a terminal instead
@@ -338,6 +365,25 @@ What to know before you rely on it:
 - The answers it sells are passed on as received from the sellers it paid. Selling them on is your
   call and your responsibility, exactly as with a bundle you upload yourself.
 - Nothing here promises a sale. A machine nobody pays simply stops after its first build.
+
+## What changed in v3.2 (2026-12-22)
+
+- **One charge.** The machine no longer pays makememoneynomistakes.ai for its routes answer
+  (0.002 USDC) or for the market context a build carries (0.01 USDC): both are free for kits, and
+  `MMNM_PAY` and `MMNM_CONTEXT` do nothing any more. The one bundle read in every 20 ("The fee") is
+  all that site is paid. A kit still on v3.0 or v3.1 goes on paying those two until it is updated,
+  or sets `MMNM_PAY = "false"`.
+- **Going live is adding the key.** `NETWORK = "auto"`, and the deploy page asks for the CDP key.
+- **The key is tried.** The setup page asks the facilitator whether it takes your CDP key and shows
+  the answer. An unpaid request to a kit that cannot take payments is told so in words, not with a
+  bare server error.
+- **No file to edit.** `CORS_ORIGINS` names the listing page as deployed, and your own paying
+  wallets are saved on the setup page.
+- **`UPLOAD_TOKEN` is optional.** Without it uploads are off and the kit sells what its machine builds.
+- **A plainer note.** When the routes list gives no answer, the run's note says what it gave.
+
+To bring an older kit up to v3.2, copy this version's files over the ones in your copy and keep your
+own `wrangler.toml` values (your KV id above all); your secrets and stored bundles are untouched.
 
 ## Files
 

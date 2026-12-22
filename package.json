@@ -1,6 +1,6 @@
 {
   "name": "x402-resell-worker",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -24,5 +24,36 @@
     "@cloudflare/workers-types": "^5.20261019.1",
     "typescript": "^5.6.0",
     "wrangler": "^4.147.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "PAY_TO": {
+        "description": "Your receiving wallet's public address (0x...). Sales are paid here. The address only, never the wallet's secret."
+      },
+      "SETUP_TOKEN": {
+        "description": "A secret you make up: 32 or more random characters (a password manager's generator, or a suggested strong password pasted twice). It opens your kit's /machine/setup page. Keep it, and never give it to an agent."
+      },
+      "CDP_API_KEY_ID": {
+        "description": "The ID of your own Coinbase Developer Platform API key. With both key fields filled the kit is live on Base, with real money. No key yet? Leave it empty, or type later: the kit starts on the test network and goes live when you add the key."
+      },
+      "CDP_API_KEY_SECRET": {
+        "description": "The same API key's secret, pasted whole. No key yet? Leave it empty, or type later."
+      },
+      "PRICE_USDC": {
+        "description": "What one read of a bundle costs, in USDC. 0.02 is two cents."
+      },
+      "NETWORK": {
+        "description": "Leave it as auto: Base (real money) once both Coinbase key fields are filled, Base Sepolia (test money) until then."
+      },
+      "DESCRIPTION": {
+        "description": "One plain line saying what you sell, shown in the x402 Bazaar. At most 400 characters."
+      },
+      "CORS_ORIGINS": {
+        "description": "Leave it as it is: it lets the listing page at app.makememoneynomistakes.ai pay a topic's first read from your own browser wallet. Empty it to allow no web page."
+      },
+      "BUNDLES": {
+        "description": "Storage for your bundles and the kit's own records. Cloudflare makes it for you."
+      }
+    }
   }
 }

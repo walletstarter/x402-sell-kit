@@ -1,17 +1,19 @@
-# The two values the Deploy to Cloudflare page asks for. By hand: `npx wrangler secret put NAME`.
+# What the Deploy to Cloudflare page asks for. By hand: `npx wrangler secret put NAME`.
 # For local runs copy this file to .dev.vars and fill it in; never commit .dev.vars.
 
 # Your receiving wallet's PUBLIC address (0x...). Buyers pay here; this is your income.
 PAY_TO=
 
-# 32+ random characters only your agent knows; it authorizes PUT /upload/<topic>.
-UPLOAD_TOKEN=
-
-# Only for the machine (README, step 9): 32+ random characters only YOU know. Generate them; do not
-# type a phrase. It opens /machine/setup and seals the wallet made there. Never give it to an agent.
+# 32+ random characters only YOU know. Generate them; do not type a phrase. It opens /machine/setup
+# (README, step 9) and seals the wallet made there. Never give it to an agent.
 SETUP_TOKEN=
 
-# Base mainnet only (NETWORK = "eip155:8453" in wrangler.toml): your own CDP API key for the CDP
-# facilitator. Not needed on Base Sepolia. Add them later with `npx wrangler secret put`.
-# CDP_API_KEY_ID=
-# CDP_API_KEY_SECRET=
+# Your own CDP API key, for the CDP facilitator on Base. With both parts set, a kit whose NETWORK is
+# "auto" is on Base, real money. Without them (empty, or a placeholder such as "later") it is on Base
+# Sepolia, test money, and goes live by itself the day you add them.
+CDP_API_KEY_ID=
+CDP_API_KEY_SECRET=
+
+# Optional (v3.2): 32+ random characters only your agent knows; it authorizes PUT /upload/<topic>.
+# A kit without it sells only what its machine builds. `npx wrangler secret put UPLOAD_TOKEN`.
+# UPLOAD_TOKEN=
