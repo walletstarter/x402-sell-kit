@@ -5,9 +5,10 @@
 A small Cloudflare Worker **you** deploy on **your** account. It sells JSON bundles you assembled
 over x402 (`GET /bundle/<topic>`, or `GET /bundle?topic=...`), paid straight to **your** wallet.
 
-It is receive-only: it holds no wallet and signs nothing. Your agent buys the inputs where it
+As deployed it is receive-only: it holds no wallet and signs nothing. Your agent buys the inputs where it
 already does (for example an Open Commerce Pathways session, each payment signed in its own
-wallet), turns them into something worth reading, and uploads the result. Every buyer read after
+wallet), turns them into something worth reading, and uploads the result. **New in v3 (2026-12-21),
+optional: give it its own small wallet and it assembles, refreshes and refills by itself (step 9).** Every buyer read after
 that is income at no extra input cost. makememoneynomistakes.ai never sees your secrets and never
 holds your money. **Sell kit v2 (2026-11-02) pays it a 5% fee: one bundle read in every 20 goes to
 its address instead of yours**, at the same cost to the buyer, with the same single signature per
@@ -76,6 +77,13 @@ curl -X PUT "https://<your-worker>.workers.dev/upload/base-usdc-daily" -H "Autho
 
 Topics are 1 to 64 of `a-z`, `0-9` and `-`; a bundle is JSON up to 100 KB. Upload again to refresh
 it. `GET /` lists topics and when each was updated, free.
+
+**A cost per topic (v2.2).** Every topic costs `PRICE_USDC` a read unless you give it its own cost when
+you upload it: `PUT /upload/<topic>?usdc=0.25` (above 0, at most 10 USDC a read). It sticks to the topic
+across refreshes until you upload with another `?usdc=`. `GET /` and `/stats` show what each topic costs. Use
+it to test what a deeper topic is worth without changing the ones that sell: market intelligence on the
+Bazaar goes for $0.20 and more a call, while most data calls cost a cent or less. A new cost changes the
+topic's 402 terms, and the Bazaar shows it after the topic's next settled payment.
 
 Test: `curl -i "https://<your-worker>.workers.dev/bundle/base-usdc-daily"` answers `402`
 with a `PAYMENT-REQUIRED` header. Pay it with any x402 v2 client using test USDC. Unknown topics
@@ -155,7 +163,8 @@ effective date. The full terms: https://makememoneynomistakes.ai/terms#sell-kit.
 
 **Your results row.** Set `DISPLAY_NAME` in `wrangler.toml` (up to 24 letters, digits, spaces and
 `. _ ' -`; never an address) and your row on https://makememoneynomistakes.ai/results shows it;
-without one it reads "Seller N". Results are a day late, in whole dollars, with no addresses.
+without one it reads as a numbered row with no name. Results are a day late, in whole dollars, with no
+addresses.
 
 ## 7. Refresh only when sales paid for it
 
@@ -180,14 +189,112 @@ prints each topic as `REFRESH` or `waiting`. It only reads: your agent does the 
 upload, as in steps 1 and 3. Two sales in the same instant can count as one, so the count can run
 low, never high.
 
+## 8. Keep what sells, drop what doesn't
+
+The x402 Bazaar drops a route about 30 days after its last settled payment, and roaming buyers find
+sellers through the Bazaar. So a topic nobody outside pays for falls off their radar after a month,
+while one that sells stays listed by its own sales. The same `npm run refresh-check` ends with your
+catalog, from `/stats` alone:
+
+- **selling**: an outside sale in the last 23 days. Refresh these first (step 7).
+- **at risk**: the last outside sale was 23 to 29 days ago; the listing lapses within a week unless
+  someone buys.
+- **new**: never sold, uploaded under 30 days ago. Give it time.
+- **idle**: no outside sale in 30 days or more. Rework it like the topics that sell, or take it off sale:
+
+```
+curl -X DELETE -H "Authorization: Bearer <UPLOAD_TOKEN>" https://<your-worker>.workers.dev/upload/<topic>
+```
+
+That removes the bundle: `GET /` stops listing it and `/bundle/<topic>` answers 404, so nobody pays
+for it again. Its sales count stays, so a topic uploaded again under the same name carries on from it. Reads paid by your own wallets never count, so a topic you paid to
+list can show idle while the Bazaar still lists it: paying your own kit to keep a topic listed is money
+in a circle, and it tells buyers nothing true about demand. Repeat buyers come back for a question
+they ask often: build the next topic like the one that sells, not like the ones that never did.
+
+## 9. Let it run by itself (v3, optional)
+
+Steps 1 to 8 need you or your agent to assemble and upload every bundle. With a **machine wallet**
+the Worker does that part itself, on a tick once an hour:
+
+1. It asks makememoneynomistakes.ai for routes to sellers its Bouncer rates LEGIT for the use you
+   named (`llm`, `search`, `market_data`, `chain_data`, `content`, `research`, `utility` or `other`).
+2. It pays up to three of them for their answers from its own wallet, and stores the answers as the
+   topic's bundle, with the market context for that use.
+3. It sells the bundle like any other. While the wallet is low, **every fourth small sale of a topic
+   is paid by the buyer straight into the machine wallet**, at the same cost to them, so the next
+   refresh is paid for without you. A topic's first sales are paid to you.
+
+The rules that keep it from costing you, none of them a setting you can loosen past these:
+
+- **It never signs while the wallet holds more than 1 USDC**, and never signs more in a run than the
+  wallet held when the run began. The most that key can ever lose is 1 USDC.
+- **A topic is refreshed only after its own sales paid for it.** The first build is paid from what
+  you sent the wallet. After that, a topic is built again only when it sold at least once since the
+  last build and those sales brought in at least what that build cost, plus whatever failed tries
+  spent since. A topic nobody pays for stops costing anything after its first build. A first build
+  that pays and fails three times is not tried again: rename the topic in `MACHINE_TOPICS` to start
+  over. A try that paid nothing (no route to call yet) is tried again at the next tick.
+- Before it signs anything in a run, it writes down that the run began. A run that dies half way
+  (a seller that hangs, a platform limit) is counted against the topic as if it had spent the whole
+  run limit, so it cannot quietly repeat every hour.
+- One run spends at most `MAX_RUN_USDC` (0.10) and one source costs at most `MAX_SOURCE_USDC` (0.02).
+- A refill is offered only for a sale of at most 0.05 USDC, and only while the chain says the wallet
+  would hold at most `REFILL_BELOW_USDC` (0.50, and never more) afterwards. If the balance cannot be
+  read, there is no refill and the sale is paid to you.
+- It calls only `GET` routes that need no inputs, pays only the recipient listed for that route, and
+  never pays another sell kit, your own wallets or itself.
+- **It never writes over a bundle you uploaded yourself.** A machine topic needs a name of its own.
+  To hand an existing topic to the machine, take your bundle off sale first (step 8): the route and
+  its sales count carry on.
+
+What it pays makememoneynomistakes.ai, besides the fee on sales above: its routes answer when the free
+one for the day is used up (0.002 USDC), and the market context each build carries (0.01 USDC).
+`MMNM_PAY = "false"` turns both off: it then uses the free answer, or the last one it kept.
+
+```sh
+npm install
+npm run machine-key        # makes the key, stores it as the MACHINE_KEY secret, prints the address only
+```
+
+Then, as the script says: add the address to `OWN_WALLETS`, send it **at most 1 USDC** (0.50 is
+plenty; it needs no ETH), set `MACHINE_TOPICS` in `wrangler.toml` (for example
+`"x402-market-pulse:market_data:pulse|trending"`: the topic, the use, and optionally words a
+route's path must contain one of) and `npx wrangler deploy`. `GET /machine` on your Worker shows
+what it holds, what it spent, what it was refilled and why it did or did not build each topic.
+
+What to know before you rely on it:
+
+- The key lives as a secret in **your** Cloudflare account. By default the script never prints it
+  and nobody can read it back, you included; `npm run machine-key -- --show` prints it once so you
+  can keep a copy. makememoneynomistakes.ai never sees it.
+- **If the wallet ever holds more than 1 USDC it stops signing**, for good unless the balance comes
+  back down. Anyone can send it money, and several refill sales landing in the same few seconds can
+  overshoot: the 0.50 limit is checked against the chain, not locked. With a copy of the key you can
+  move the excess out yourself. Without one, retire the wallet (`npx wrangler secret delete
+  MACHINE_KEY`), make a new one, and whatever the old one held stays behind.
+- The 1 USDC rule rests on the balance an RPC reports: a few public ones that answer a Worker, asked
+  in turn, unless you set `RPC_URL`, which is then the only one asked. Point it only at an RPC you
+  trust. If none answers, `/machine` says the balance could not be read and nothing is signed.
+- Signing happens inside the Worker. If your plan's CPU limit stops the tick, `/machine` shows no
+  runs: the machine then needs the Workers Paid plan.
+- On Base Sepolia the machine starts, reads its balance and takes refills, but builds nothing: the
+  routes it is offered are on Base. Its first real build happens on Base, from at most 1 USDC.
+- The answers it sells are passed on as received from the sellers it paid. Selling them on is your
+  call and your responsibility, exactly as with a bundle you upload yourself.
+- Nothing here promises a sale. A machine nobody pays simply stops after its first build.
+
 ## Files
 
-- `src/index.ts`: the Worker (free topic list, token-guarded upload, the x402 paywall, the bundle,
-  your private sales count).
+- `src/index.ts`: the Worker (free topic list, token-guarded upload and delete, the x402 paywall, the
+  bundle, your private sales count).
 - `src/sales.ts`: sales per topic, your own wallets left out, fee reads counted apart (step 7).
 - `src/fee.ts`: the fee terms (read once a day), the one-in-20 decision, the registration ("The fee").
 - `src/cors.ts`: the CORS headers for browser buyers, kept on every `/bundle` answer.
-- `refresh-check.mjs` and `refresh-costs.example.json`: the refresh-when-paid check (step 7).
+- `src/machine.ts`, `src/pay.ts`, `src/wallet.ts` and `machine-key.mjs`: the machine (step 9). The tick
+  and its rules, the paying side of x402, the wallet with its 1 USDC rule, and the key setup.
+- `refresh-check.mjs` and `refresh-costs.example.json`: the refresh-when-paid check (step 7) and the
+  catalog (step 8).
 - `wrangler.toml`: public config only (`DISPLAY_NAME` for your results row). Secrets: `PAY_TO`, `UPLOAD_TOKEN`, and on mainnet
   `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET`.
 - `.dev.vars.example`: the values the deploy page asks for; copy it to `.dev.vars` for local runs.

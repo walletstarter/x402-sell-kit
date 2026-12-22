@@ -1,16 +1,19 @@
 {
   "name": "x402-resell-worker",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "check": "tsc --noEmit",
     "deploy": "wrangler deploy",
-    "refresh-check": "node refresh-check.mjs"
+    "refresh-check": "node refresh-check.mjs",
+    "machine-key": "node machine-key.mjs"
   },
   "dependencies": {
     "@coinbase/x402": "2.1.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "@x402/core": "2.28.0",
     "@x402/evm": "2.28.0",
     "@x402/extensions": "2.28.0",
