@@ -8,6 +8,11 @@
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 
+// No table of precomputed points: the library's default one takes several times a free Worker's whole
+// CPU allowance to build on the first signature of every cold start. Without it a signature costs a
+// little more each time and the first one costs the same as the rest.
+secp256k1.Point.BASE.precompute(1);
+
 /** HARD: the most USDC (6 decimals) the machine wallet may hold while it signs, and so the most it can lose. $1. */
 export const CAP_UNITS = 1_000_000n;
 
@@ -161,12 +166,14 @@ export function balanceCheck(balance: bigint): { ok: true } | { ok: false; reaso
 
 /**
  * The run's signer. It refuses to exist above $1 or at zero, and refuses any payment that would take
- * the run past the balance it started with (or past `runLimit`, when that is lower).
+ * the run past the balance it started with (or past `runLimit`, when that is lower). `known` is this
+ * same key's address when the caller has just derived it (one curve multiplication saved), never
+ * an address from anywhere else.
  */
-export function signerFor(secret: Uint8Array, balance: bigint, runLimit?: bigint): Signer {
+export function signerFor(secret: Uint8Array, balance: bigint, runLimit?: bigint, known?: string): Signer {
   const check = balanceCheck(balance);
   if (!check.ok) throw new Error(check.reason);
-  const address = addressOf(secret);
+  const address = known ?? addressOf(secret);
   // A run's own limit can only lower what it may sign, never raise it past the balance.
   let remaining = runLimit !== undefined && runLimit >= 0n && runLimit < balance ? runLimit : balance;
   return {

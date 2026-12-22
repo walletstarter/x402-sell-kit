@@ -7,6 +7,10 @@ PAY_TO=
 # 32+ random characters only your agent knows; it authorizes PUT /upload/<topic>.
 UPLOAD_TOKEN=
 
+# Only for the machine (README, step 9): 32+ random characters only YOU know. Generate them; do not
+# type a phrase. It opens /machine/setup and seals the wallet made there. Never give it to an agent.
+SETUP_TOKEN=
+
 # Base mainnet only (NETWORK = "eip155:8453" in wrangler.toml): your own CDP API key for the CDP
 # facilitator. Not needed on Base Sepolia. Add them later with `npx wrangler secret put`.
 # CDP_API_KEY_ID=

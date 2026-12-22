@@ -3,11 +3,15 @@
 // inputs elsewhere (for example in an Open Commerce Pathways session, signing in its own wallet),
 // turns them into a bundle and uploads it here; buyers pay you per read. You deploy it, you keep
 // the income.
-// v3 (2026-12-21), optional: set a MACHINE_KEY secret and the Worker runs by itself (README, step 9;
+// v3 (2026-12-21), optional: give it a machine wallet and the Worker runs by itself (README, step 9;
 // src/machine.ts). It then holds ONE key, yours, for a wallet that never signs while it holds more
 // than 1 USDC: it pays LEGIT sellers for a bundle's sources on a cron, refreshes a topic only after
 // its own sales covered the last refresh, and takes one sale in a few into that wallet until it is
-// topped up. Without the secret none of that code runs.
+// topped up. Without a wallet none of that code runs.
+// v3.1: the wallet can be made without a terminal, at GET /machine/setup (src/setup-page.ts): the key
+// is made here and kept sealed in your own KV namespace under your SETUP_TOKEN secret
+// (src/keystore.ts). A MACHINE_KEY secret, made by `npm run machine-key`, still works and wins when
+// both exist. The upload token opens none of it.
 // v2 (2026-11-02): one read in twenty is paid to makememoneynomistakes.ai instead of you (the 5% fee;
 // 0% for wallets grandfathered before the effective date), the kit registers itself so your wallet
 // gets a Pathways ledger and a results row, and DISPLAY_NAME labels that row. README, "The fee".
@@ -22,9 +26,11 @@ import { ALLOW_HEADERS, ALLOW_METHODS, allowedOrigins, allowOrigin, EXPOSE_HEADE
 import { DEFAULT_MMNM_ORIGIN, FEE_TO, type FeeTerms, feeTerms, isFeeRead, KIT_VERSION, register } from './fee';
 import { countSale, readCount, salesSince } from './sales';
 import { atomic, topicPrice, topicPriceParam, usdcString } from './price';
-import { isRefillRead, loadState, machineConfig, machineStatus, REFILL_MAX_CHARGE_UNITS, runMachine, usdcBalance, wantsRefill } from './machine';
+import { addressRecord, CONFIG_KEY, loadRecord, MADE_PREFIX, openKey, readRecord, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
+import { isRefillRead, loadState, machineConfig, machineStatus, parseTopics, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
 import { signedRecipient } from './pay';
-import { addressOf, CAP_UNITS, CHAINS, keyFromHex } from './wallet';
+import { setupPage } from './setup-page';
+import { CAP_UNITS, CHAINS, newKey, toHex } from './wallet';
 
 interface Env {
   BUNDLES: KVNamespace; // your bundles, one key per topic (and the kit's own counters and cached terms)
@@ -41,9 +47,10 @@ interface Env {
   OWN_WALLETS?: string; // optional: your own paying wallets, comma-separated; their reads are never counted as sales (README, step 7)
   DISPLAY_NAME?: string; // optional: up to 24 characters; labels your row on makememoneynomistakes.ai/results (never an address)
   MMNM_ORIGIN?: string; // optional: where the kit reads its fee terms and registers; the default is makememoneynomistakes.ai
-  // v3, all optional: the machine (README, step 9). Without MACHINE_KEY none of it runs.
-  MACHINE_KEY?: string; // secret: the machine wallet's own key (npm run machine-key makes it; it holds at most 1 USDC while it signs)
-  MACHINE_TOPICS?: string; // "topic:use" or "topic:use:word|word", comma-separated, e.g. "x402-market-pulse:market_data:pulse|trending"
+  // v3, all optional: the machine (README, step 9). Without a machine wallet none of it runs.
+  SETUP_TOKEN?: string; // secret: 32+ random characters that open /machine/setup and seal the wallet it makes. Not the upload token: never hand it to an agent.
+  MACHINE_KEY?: string; // secret, terminal setup only: the machine wallet's own key (npm run machine-key). The setup page keeps a sealed key in KV instead.
+  MACHINE_TOPICS?: string; // "topic:use" or "topic:use:word|word", comma-separated, e.g. "x402-market-pulse:market_data:pulse|trending" (topics saved on the setup page win)
   MAX_SOURCE_USDC?: string; // the most one source may cost (default 0.02)
   MAX_RUN_USDC?: string; // the most one run may spend in all (default 0.10)
   MACHINE_SOURCES?: string; // sources per bundle (default 3)
@@ -69,7 +76,9 @@ const MAX_BUNDLE_BYTES = 100_000;
 // the whole payment when that text passes about 510 characters (measured 2026-11-02: 500 passed, 511
 // did not), so a long DESCRIPTION silently fails every sale. A route adds " This route serves the
 // <topic> bundle." (at most 95 characters) to it, so the configured line stops at 400.
-export const DESCRIPTION_MAX = 400;
+// Not exported: the Workers runtime reads every named export of this file as an entrypoint and
+// refuses to start on one that is not a handler (`wrangler dev` failed on it).
+const DESCRIPTION_MAX = 400;
 
 /** Checks the config; throws with a readable reason so a bad deploy fails loud. */
 function readConfig(env: Env): bigint {
@@ -114,26 +123,34 @@ function sameToken(a: string, b: string): boolean {
 }
 
 /**
- * The machine wallet (v3), when a MACHINE_KEY secret is set and valid: its public address and chain.
- * Derived once per isolate. A missing or malformed key means no machine, never an error on a sale.
+ * The machine wallet's public address (v3), from the record this Worker keeps in KV (src/keystore.ts):
+ * read at most once a minute per isolate, accepted only with the tag its own secret makes (SETUP_TOKEN
+ * for a sealed wallet, MACHINE_KEY for a terminal one), and never worked out from the key here, so a
+ * sale costs no curve arithmetic. Null means no machine: no wallet yet, or (a MACHINE_KEY kit) no
+ * tick has written the record for the key it holds now.
  */
-let machineWallet: { address: string; key: string } | null | undefined;
-function machineOf(env: Env): { address: string } | null {
-  if (machineWallet === undefined || (machineWallet !== null && machineWallet.key !== env.MACHINE_KEY)) {
-    machineWallet = null;
-    if (env.MACHINE_KEY && CHAINS[env.NETWORK]) {
-      try {
-        machineWallet = { address: addressOf(keyFromHex(env.MACHINE_KEY)), key: env.MACHINE_KEY };
-      } catch {
-        console.error('machine: MACHINE_KEY is set but is not a valid key; the machine is off');
-      }
-    }
+let knownWallet: { at: number; address: string | null } | null = null;
+async function machineOf(env: Env): Promise<{ address: string } | null> {
+  if (!CHAINS[env.NETWORK]) return null;
+  const now = Date.now();
+  if (!knownWallet || now - knownWallet.at > 60_000) {
+    knownWallet = { at: now, address: (await walletOnRecord(env, await loadRecord(env.BUNDLES)))?.address ?? null };
   }
-  return machineWallet ? { address: machineWallet.address } : null;
+  return knownWallet.address ? { address: knownWallet.address } : null;
 }
 
-/** The machine's settings. A kit that holds MMNM_TOKEN is the site's own and never pays the site. */
-const machineCfg = (env: Env) => ({ ...machineConfig(env), ...(env.MMNM_TOKEN?.trim() ? { payForPicks: false, payForContext: false } : {}) });
+/**
+ * The machine's settings. Topics saved on the setup page win over the MACHINE_TOPICS variable (read at
+ * most once a minute per isolate). If the saved topics cannot be read this throws: nobody falls back
+ * to the variable's list by accident. A kit that holds MMNM_TOKEN is the site's own and never pays the site.
+ */
+let knownTopics: { at: number; text: string | null } | null = null;
+async function machineCfg(env: Env) {
+  const now = Date.now();
+  if (!knownTopics || now - knownTopics.at > 60_000) knownTopics = { at: now, text: await savedTopics(env.BUNDLES) };
+  const base = machineConfig(knownTopics.text !== null ? { ...env, MACHINE_TOPICS: knownTopics.text } : env);
+  return { ...base, ...(env.MMNM_TOKEN?.trim() ? { payForPicks: false, payForContext: false } : {}) };
+}
 /** Where the wallet's balance is read: your RPC_URL alone when you set one, else public RPCs that answer a Worker, asked in turn. */
 const rpcOf = (env: Env): readonly string[] => {
   const own = (env.RPC_URL ?? '').trim();
@@ -306,9 +323,189 @@ app.get('/stats', async (c) => {
 
 // Free (v3): what the machine is doing, for you and for anyone checking it. Never the key.
 app.get('/machine', async (c) => {
-  const machine = machineOf(c.env);
-  if (!machine) return c.json({ machine: false });
-  return c.json(machineStatus(await loadState(c.env.BUNDLES), machineCfg(c.env), machine.address, CHAINS[c.env.NETWORK]!));
+  const machine = await machineOf(c.env);
+  if (!machine) return c.json({ machine: false, setup: '/machine/setup' });
+  try {
+    return c.json(machineStatus(await loadState(c.env.BUNDLES), await machineCfg(c.env), machine.address, CHAINS[c.env.NETWORK]!));
+  } catch {
+    return c.json({ error: 'the machine\'s settings could not be read just now' }, 503);
+  }
+});
+
+// The setup page and its routes are served over https only (a local run aside): the setup token and
+// a key shown once must never cross the network in the clear.
+const local = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+async function httpsOnly(c: Context<App>, next: Next): Promise<Response | void> {
+  const url = new URL(c.req.url);
+  if (url.protocol === 'https:' || local(url.hostname)) return next();
+  if (c.req.method === 'GET' && url.pathname === '/machine/setup') {
+    url.protocol = 'https:';
+    return c.redirect(url.toString(), 301);
+  }
+  return c.json({ error: 'use https' }, 400);
+}
+app.use('/machine/setup', httpsOnly);
+app.use('/machine/setup/*', httpsOnly);
+
+// Yours only (v3.1): the machine's setup, without a terminal (README, step 9). The page itself is
+// public and holds nothing; every route under it takes your SETUP_TOKEN and is same-origin only.
+app.get('/machine/setup', (c) => {
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
+  return c.html(setupPage(nonce), 200, {
+    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'Strict-Transport-Security': 'max-age=31536000',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+  });
+});
+
+/**
+ * The gate on every setup route: a usable SETUP_TOKEN on the Worker, and the same one on the request.
+ * The upload token does not pass: it is the one you hand an agent, and it must not be able to make,
+ * replace or redirect a wallet.
+ */
+function refused(c: Context<App>): Response | null {
+  c.header('Cache-Control', 'no-store');
+  if (!usableSecret(c.env.SETUP_TOKEN)) {
+    return c.json({ error: 'Add a SETUP_TOKEN secret to this Worker first: 32 or more random characters (generate them, do not type a phrase). Cloudflare dashboard > your Worker > Settings > Variables and Secrets.' }, 503);
+  }
+  if (!sameToken(c.req.header('Authorization') ?? '', `Bearer ${c.env.SETUP_TOKEN}`)) return c.json({ error: 'unauthorized' }, 401);
+  return null;
+}
+
+/** After the wallet on record changes: the balance on file belonged to the wallet before, so it is cleared until the next run reads the new one. */
+async function forgetBalance(env: Env): Promise<void> {
+  const state = await loadState(env.BUNDLES);
+  state.balance_units = null;
+  state.balance_at = null;
+  await env.BUNDLES.put(STATE_KEY, JSON.stringify(state));
+}
+
+app.get('/machine/setup/state', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const env = c.env;
+  const chain = CHAINS[env.NETWORK];
+  let stored: Awaited<ReturnType<typeof readRecord>>;
+  let cfg: Awaited<ReturnType<typeof machineCfg>>;
+  let saved: string | null;
+  try {
+    stored = await readRecord(env.BUNDLES);
+    knownTopics = null; // this page always shows what is stored now
+    cfg = await machineCfg(env);
+    saved = await savedTopics(env.BUNDLES);
+  } catch {
+    return c.json({ error: 'This kit\'s storage could not be read just now. Try again.' }, 503);
+  }
+  const wallet = await walletOnRecord(env, stored.record);
+  let config: string | null = null;
+  try {
+    readConfig(env);
+  } catch (e) {
+    config = e instanceof Error ? e.message : 'the kit is not configured';
+  }
+  // A sealed wallet is stored but is not in use: say why, and what to name to retire it.
+  const sealedAside = !wallet && !env.MACHINE_KEY && stored.present && (stored.record === null || stored.record.ct !== undefined);
+  const wallet_note = env.MACHINE_KEY
+    ? wallet
+      ? null
+      : 'This kit has a MACHINE_KEY secret. Its wallet appears here after its next run.'
+    : sealedAside
+      ? 'A wallet is stored here that this SETUP_TOKEN cannot open: the token changed since it was made, or its record was altered. The machine is off until you retire it and make a new one.'
+      : null;
+  return c.json({
+    kit_version: KIT_VERSION,
+    network: env.NETWORK,
+    checks: { config, real_money: env.NETWORK === 'eip155:8453', cdp_keys: Boolean(env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) },
+    wallet,
+    can_make: !env.MACHINE_KEY, // a MACHINE_KEY kit's wallet is its secret: none is made here
+    // What POST /machine/setup/wallet must be told to replace, when a wallet is stored: its address, or "unreadable".
+    replace_with: env.MACHINE_KEY ? null : wallet ? wallet.address : sealedAside ? (stored.record?.address ?? 'unreadable') : null,
+    wallet_note,
+    topics: cfg.topics,
+    topics_from: saved !== null ? 'setup' : env.MACHINE_TOPICS ? 'variable' : null,
+    uses: USES,
+    status: wallet && chain ? machineStatus(await loadState(env.BUNDLES), cfg, wallet.address, chain) : null,
+  });
+});
+
+// Makes the machine wallet: the key is made here, sealed under your SETUP_TOKEN and stored in your
+// KV namespace. It is returned once, in this answer, only when you ask ({"show": true}); otherwise
+// never. A kit that already has a wallet keeps it unless you name it ({"replace": "<its address>"}).
+// Every sealed key is also kept under its own name, so replacing a wallet destroys nothing.
+app.post('/machine/setup/wallet', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  if (!CHAINS[c.env.NETWORK]) return c.json({ error: 'NETWORK must be eip155:8453 (Base) or eip155:84532 (Base Sepolia)' }, 400);
+  if (c.env.MACHINE_KEY) return c.json({ error: 'This kit already has a machine wallet: its MACHINE_KEY secret. Delete that secret first if you want a wallet made here.' }, 409);
+  const body: unknown = await c.req.json().catch(() => null);
+  const asked = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
+  let stored: Awaited<ReturnType<typeof readRecord>>;
+  try {
+    stored = await readRecord(c.env.BUNDLES);
+  } catch {
+    return c.json({ error: 'This kit\'s storage could not be read just now, so nothing was changed. Try again.' }, 503);
+  }
+  // An address-only record is what a MACHINE_KEY that is gone left behind: no wallet. Anything else
+  // that is stored is a wallet, readable or not, and is replaced only when it is named.
+  const leftover = stored.record !== null && stored.record.ct === undefined;
+  const inPlace = stored.present && !leftover ? (stored.record?.address ?? 'unreadable') : null;
+  if (inPlace !== null && asked.replace !== inPlace) {
+    return c.json({ error: `This kit already has a machine wallet. To retire it and make a new one, send {"replace": "${inPlace}"}: whatever it holds stays behind unless you kept its key.`, address: inPlace }, 409);
+  }
+  const made = newKey();
+  const sealed = JSON.stringify(await sealKey(c.env.SETUP_TOKEN!, made.secret, made.address, new Date(), (n) => crypto.getRandomValues(new Uint8Array(n))));
+  const shown = asked.show === true ? toHex(made.secret) : null;
+  made.secret.fill(0);
+  await c.env.BUNDLES.put(`${MADE_PREFIX}${made.address}`, sealed); // its own copy first: never overwritten
+  await c.env.BUNDLES.put(WALLET_KEY, sealed);
+  knownWallet = null;
+  await forgetBalance(c.env);
+  // Two of these at the same moment would each name a different wallet: only the one that is stored counts.
+  const now = await loadRecord(c.env.BUNDLES);
+  if (now?.address !== made.address) return c.json({ error: 'Another wallet was made at the same moment. Reload the page and use the address it shows.' }, 409);
+  return c.json({ address: made.address, kept: 'kit', key: shown }, 201);
+});
+
+// Saves the machine's topics (the same text MACHINE_TOPICS takes). An empty list hands back to the variable.
+app.put('/machine/setup/topics', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const body: unknown = await c.req.json().catch(() => null);
+  const text = typeof body === 'object' && body !== null && typeof (body as Record<string, unknown>).topics === 'string' ? ((body as Record<string, unknown>).topics as string).trim() : null;
+  if (text === null || text.length > 4000) return c.json({ error: 'send {"topics": "name:use,name:use:word|word"}' }, 400);
+  const parsed = parseTopics(text);
+  const asked = text.split(',').filter((e) => e.trim()).length;
+  const known = new Set<string>(USES);
+  if (parsed.length !== asked || parsed.some((t) => !known.has(t.use))) {
+    return c.json({ error: `Each topic is name:use or name:use:word|word. A name is 1-64 of a-z, 0-9 and -, used once; a use is one of ${USES.join(', ')}; up to 6 words of 2-24 letters, digits and -; at most 20 topics.` }, 400);
+  }
+  if (parsed.length) {
+    const canonical = parsed.map((t) => `${t.topic}:${t.use}${t.match.length ? `:${t.match.join('|')}` : ''}`).join(',');
+    await c.env.BUNDLES.put(CONFIG_KEY, JSON.stringify({ v: 1, topics: canonical, saved_at: new Date().toISOString() }));
+  } else {
+    await c.env.BUNDLES.delete(CONFIG_KEY);
+  }
+  knownTopics = null;
+  // The machine never writes over a bundle you uploaded yourself: say which names it will leave alone.
+  const left_alone: string[] = [];
+  for (const t of parsed) {
+    const have = await c.env.BUNDLES.getWithMetadata<BundleMeta & { machine?: boolean }>(t.topic);
+    if (have.value !== null && have.metadata?.machine !== true) left_alone.push(t.topic);
+  }
+  return c.json({ topics: parsed, left_alone });
+});
+
+// One run now, by the same rules as the hourly one (it builds only what is due). A run that started
+// less than a minute ago, by this button or by the clock, makes this one stand down.
+app.post('/machine/setup/run', async (c) => {
+  const no = refused(c);
+  if (no) return no;
+  const run = tick(c.env);
+  c.executionCtx.waitUntil(run); // it finishes even if you close the page
+  return c.json({ note: await run });
 });
 
 // Yours only: your agent uploads a bundle it assembled. Bearer UPLOAD_TOKEN.
@@ -371,14 +568,21 @@ async function paid(c: Context<App>, next: Next, topic: string, route: 'GET /bun
   // that already carries a payment is judged by who that payment was signed for (a buyer who was
   // offered a refill is not refused because another sale landed first), and still refused as a
   // refill if the chain says it would take the wallet past its 1 USDC cap.
-  const machine = machineOf(c.env);
-  const cfg = machine ? machineCfg(c.env) : null;
+  const machine = await machineOf(c.env);
+  const cfg = machine ? await machineCfg(c.env).catch(() => null) : null; // settings that cannot be read: no refill, the sale goes on
   let refillRead = false;
   if (!feeRead && machine && cfg && cfg.topics.length > 0 && cfg.refillOneIn > 0 && charge <= REFILL_MAX_CHARGE_UNITS) {
     const signedFor = signedRecipient(c.req.header('PAYMENT-SIGNATURE') ?? c.req.header('X-PAYMENT'));
     if (signedFor !== null ? signedFor === machine.address : isRefillRead(sold, cfg.refillOneIn)) {
-      const held = await machineBalance(c.env, machine.address);
-      refillRead = held !== null && (signedFor !== null ? held + charge <= CAP_UNITS : wantsRefill(held, charge, cfg.refillBelow));
+      // A refill names the wallet as it is stored NOW, not as this isolate remembered it for the last
+      // minute: a wallet that was just retired must not be paid.
+      const stored = await walletOnRecord(c.env, await loadRecord(c.env.BUNDLES));
+      if (stored?.address === machine.address) {
+        const held = await machineBalance(c.env, machine.address);
+        refillRead = held !== null && (signedFor !== null ? held + charge <= CAP_UNITS : wantsRefill(held, charge, cfg.refillBelow));
+      } else {
+        knownWallet = null;
+      }
     }
   }
   const paywall = paywallFor(c.env, route, topic, feeRead ? FEE_TO : refillRead && machine ? machine.address : c.env.PAY_TO, charge);
@@ -410,31 +614,59 @@ app.get('/bundle/:topic', (c) => serve(c, c.req.param('topic')));
 app.use('/bundle', (c, next) => paid(c, next, topicOf(c), 'GET /bundle'));
 app.get('/bundle', (c) => serve(c, topicOf(c)));
 
-/** One tick of the machine (v3): nothing without a valid MACHINE_KEY. Logs what happened, never the key. */
-async function tick(env: Env): Promise<void> {
-  const machine = machineOf(env);
+/**
+ * One tick of the machine (v3): nothing without a machine wallet. The key is the MACHINE_KEY secret
+ * when there is one, else the key sealed in KV by the setup page, opened for this run only. Returns
+ * (and logs) what happened, never the key.
+ */
+async function tick(env: Env): Promise<string> {
   const chain = CHAINS[env.NETWORK];
-  if (!machine || !chain || !env.MACHINE_KEY) return;
+  if (!chain) return 'no machine on this network';
+  let note: string;
   try {
+    const { record } = await readRecord(env.BUNDLES);
+    const onRecord = await walletOnRecord(env, record);
+    let keyHex: string;
+    if (env.MACHINE_KEY) {
+      keyHex = env.MACHINE_KEY;
+    } else if (record?.ct !== undefined && onRecord && usableSecret(env.SETUP_TOKEN)) {
+      keyHex = toHex(await openKey(env.SETUP_TOKEN, record));
+    } else {
+      const why = record?.ct !== undefined ? 'the machine wallet stored here cannot be opened with this SETUP_TOKEN: the machine is off' : 'no machine wallet';
+      if (record) console.log(`machine: ${why}`);
+      return why;
+    }
     const report = await runMachine({
       store: env.BUNDLES,
       fetch: (input, init) => fetch(input, init),
       now: new Date(),
       clock: () => new Date(),
-      keyHex: env.MACHINE_KEY,
+      keyHex,
+      // The key must be the key of the wallet on record, when there is one: a sealed key always has
+      // one; a MACHINE_KEY has one once a tick has written it, below.
+      ...(onRecord ? { expectAddress: onRecord.address } : {}),
       chain,
       rpcUrl: rpcOf(env),
       ownWallets: [env.PAY_TO, ...(env.OWN_WALLETS ?? '').split(',').map((w) => w.trim()).filter(Boolean)],
       origin: mmnmOrigin(env),
       ...(env.MMNM_TOKEN?.trim() ? { originToken: env.MMNM_TOKEN.trim() } : {}),
-      config: machineCfg(env),
+      config: await machineCfg(env),
       defaultCharge: readConfig(env),
       random32: () => crypto.getRandomValues(new Uint8Array(32)),
     });
-    console.log(`machine: ${report.note}`);
+    // A MACHINE_KEY wallet's address is written down, tagged with that key, so sales and GET /machine
+    // never derive it. A sealed record it displaces stays under its own name (MADE_PREFIX).
+    if (env.MACHINE_KEY && report.wallet && onRecord?.address !== report.wallet) {
+      await env.BUNDLES.put(WALLET_KEY, JSON.stringify(await addressRecord(env.MACHINE_KEY, report.wallet, new Date())));
+      knownWallet = null;
+    }
+    note = report.note;
+    console.log(`machine: ${note}`);
   } catch (e) {
-    console.error(`machine: the run stopped: ${e instanceof Error ? e.message : 'unknown error'}`);
+    note = `the run stopped: ${e instanceof Error ? e.message : 'unknown error'}`;
+    console.error(`machine: ${note}`);
   }
+  return note;
 }
 
 export default {

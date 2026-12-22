@@ -39,12 +39,16 @@ export const RETRY_HOURS = 6;
 export const MAX_FIRST_FAILS = 3;
 /** A routes answer kept from an earlier run is used only while it is this fresh. */
 export const ROUTES_FRESH_HOURS = 24;
+/** One run at a time: a run that started less than this long ago, by the clock or by the setup page, makes the next one stand down. */
+export const RUN_GAP_MS = 60_000;
 const ROUTES_TTL_SECONDS = 7 * 24 * 3600;
 const PER_SOURCE_CHARS = 24_000;
 const MAX_BUNDLE_BYTES = 100_000;
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
 const TOPIC = /^[a-z0-9-]{1,64}$/;
 const USE = /^[a-z0-9_-]{1,32}$/;
+/** The uses makememoneynomistakes.ai lists routes under: what a topic's second part may be on the setup page. */
+export const USES = ['llm', 'search', 'market_data', 'chain_data', 'content', 'research', 'utility', 'other'] as const;
 const WORD = /^[a-z0-9-]{2,24}$/;
 /** Routes that answer with nothing worth selling on (a clock, an echo, a health check), skipped unless a topic asks for them by word. */
 const TRIVIAL = /(^|[/_.-])(echo|ping|time|health|status|hello|test|version|uptime|block-number)([/_.-]|$)/;
@@ -298,8 +302,10 @@ export interface MachineDeps {
   now: Date;
   /** The time now, asked at each signature. */
   clock: () => Date;
-  /** The MACHINE_KEY secret. Never logged, stored or returned. */
+  /** The machine wallet's key (the MACHINE_KEY secret, or the key sealed in KV, opened). Never logged, stored or returned. */
   keyHex: string;
+  /** The address on the wallet's record, when there is one: a key that is not its key signs nothing. */
+  expectAddress?: string;
   chain: Chain;
   /** Where the balance is read: one RPC, or several asked in turn. */
   rpcUrl: string | readonly string[];
@@ -324,6 +330,8 @@ export interface RunReport {
   bought: number;
   spent: bigint;
   note: string;
+  /** The address of the key this run was given: the machine wallet. */
+  wallet?: string;
 }
 
 /** The routes for a use: asked from the origin (paid when it asks and MMNM_PAY allows), else the last answer kept. */
@@ -378,10 +386,21 @@ function dataOf(body: string): { data: unknown; truncated: boolean } {
  * tick tries again within the rules.
  */
 export async function runMachine(deps: MachineDeps): Promise<RunReport> {
+  // The one curve multiplication a run needs besides its signatures: the key's own address.
+  const secret = keyFromHex(deps.keyHex);
+  const address = addressOf(secret);
+  return { ...(await run(deps, secret, address)), wallet: address };
+}
+
+async function run(deps: MachineDeps, secret: Uint8Array, address: string): Promise<RunReport> {
   const { store, config, now } = deps;
   const state = await loadState(store);
+  const since = state.last_run_at === null ? Infinity : now.getTime() - Date.parse(state.last_run_at);
+  if (since >= 0 && since < RUN_GAP_MS) return { acted: false, topic: null, bought: 0, spent: 0n, note: 'another run started less than a minute ago: this one stood down' };
   state.runs += 1;
   state.last_run_at = now.toISOString();
+  // Claimed before anything else happens, so a second run starting now sees it. If this write fails, the run stops here.
+  await store.put(STATE_KEY, JSON.stringify(state));
   const done = async (report: RunReport): Promise<RunReport> => {
     state.last_note = report.note.slice(0, 300);
     await store.put(STATE_KEY, JSON.stringify(state));
@@ -389,8 +408,7 @@ export async function runMachine(deps: MachineDeps): Promise<RunReport> {
   };
   const idle = (note: string) => done({ acted: false, topic: null, bought: 0, spent: 0n, note });
 
-  const secret = keyFromHex(deps.keyHex);
-  const address = addressOf(secret);
+  if (deps.expectAddress !== undefined && deps.expectAddress.toLowerCase() !== address) return idle('the machine wallet on record is not this key\'s wallet: nothing was signed');
   let balance: bigint;
   try {
     balance = await usdcBalance(deps.fetch, deps.rpcUrl, deps.chain.asset, address);
@@ -430,7 +448,7 @@ export async function runMachine(deps: MachineDeps): Promise<RunReport> {
   const chosen = await firstDue();
   if (!chosen) return idle(yours.length ? `nothing is due; left alone because you uploaded them yourself: ${yours.join(', ')}` : 'nothing is due');
 
-  const signer = signerFor(secret, balance, config.perRun);
+  const signer = signerFor(secret, balance, config.perRun, address);
   const started = signer.remaining;
   const buyDeps: BuyDeps = { fetch: deps.fetch, signer, chain: deps.chain, now: deps.clock, random32: deps.random32 };
   const was = state.topics[chosen.topic];

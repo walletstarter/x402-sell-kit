@@ -6,7 +6,7 @@
 // only says whether this wallet pays and how often. Everything that reaches the network is in
 // `feeTerms` and `register`; the decision itself (`isFeeRead`) is pure and tested alone.
 
-export const KIT_VERSION = '3.0.0';
+export const KIT_VERSION = '3.1.0';
 /** The fee: one read in this many (5%), when the terms say this wallet pays. */
 export const DEFAULT_ONE_IN = 20;
 /** Where the fee reads go: makememoneynomistakes.ai's one receiving address (SPEC §5 "Paid calls"). Pinned. */

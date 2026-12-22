@@ -36,8 +36,9 @@ DESCRIPTION = "Curated JSON bundles from several x402 sources, one call each."
 # DISPLAY_NAME = "Night Owl Data"
 # Where the kit reads its fee terms and registers (README, "The fee"). Leave it alone.
 # MMNM_ORIGIN = "https://makememoneynomistakes.ai"
-# v3, optional: the machine (README, step 9). None of these do anything without a MACHINE_KEY secret
-# (npm run machine-key). Topics it builds by itself, as "topic:use" pairs; uses are the ids
+# v3, optional: the machine (README, step 9). None of these do anything without a machine wallet
+# (made at /machine/setup, or by npm run machine-key). Topics it builds by itself, as "topic:use" pairs
+# (topics saved on the setup page win over this variable); uses are the ids
 # makememoneynomistakes.ai lists routes under (llm, search, market_data, chain_data, content, research, utility, other).
 # Optional words after a second colon: only routes whose path contains one of them are called.
 # MACHINE_TOPICS = "x402-market-pulse:market_data:pulse|trending"
@@ -51,7 +52,7 @@ DESCRIPTION = "Curated JSON bundles from several x402 sources, one call each."
 # "false": never pay makememoneynomistakes.ai for its routes answer or the market context (free answer or the last one kept).
 # MMNM_PAY = "true"
 
-# v3: the machine's tick. It does nothing until you set a MACHINE_KEY secret; with one, it reads the
-# machine wallet's balance and builds at most one topic that is due.
+# v3: the machine's tick. It does nothing until the kit has a machine wallet (/machine/setup, or a
+# MACHINE_KEY secret); with one, it reads the wallet's balance and builds at most one topic that is due.
 [triggers]
 crons = ["23 * * * *"]

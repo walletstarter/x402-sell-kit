@@ -25,11 +25,12 @@ Base Sepolia before real money.
 ## One click
 
 The button above copies this repository into your own GitHub account, creates the KV namespace
-for your bundles, asks for your receiving wallet (`PAY_TO`) and an upload token (`UPLOAD_TOKEN`),
-and deploys the Worker on your Cloudflare account on Base Sepolia. From then on every push to your
+for your bundles, asks for your receiving wallet (`PAY_TO`), an upload token (`UPLOAD_TOKEN`) and a
+setup token (`SETUP_TOKEN`, for step 9), and deploys the Worker on your Cloudflare account on Base Sepolia. From then on every push to your
 copy redeploys it. Then upload a bundle (step 3) and, when you are ready for real money, set
-`NETWORK` to Base and add your own CDP key (step 4). Nothing of ours is in the loop: the Worker,
-the wallet and the secrets are yours. By hand instead: steps 2 to 4.
+`NETWORK` to Base and add your own CDP key (step 4). To let it run by itself after that, open
+`/machine/setup` on your Worker (step 9): no terminal needed. Nothing of ours is in the loop: the
+Worker, the wallet and the secrets are yours. By hand instead: steps 2 to 4.
 
 ## What you need
 
@@ -38,6 +39,8 @@ the wallet and the secrets are yours. By hand instead: steps 2 to 4.
   asks for it; by hand it is `npx wrangler secret put PAY_TO` (a public address kept like a secret
   only so the one-click flow can ask for it).
 - **Upload token** (`UPLOAD_TOKEN`): 32+ random characters, a Worker secret only your agent knows.
+- **Setup token** (`SETUP_TOKEN`, only for the machine, step 9): 32+ random characters, a Worker
+  secret only YOU know. It opens the machine's setup page and seals its wallet. Not for an agent.
 - For Base mainnet only: your own CDP API key (`CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`) from the
   Coinbase Developer Platform, for the CDP facilitator. Base Sepolia uses the public
   `https://x402.org/facilitator` with no key.
@@ -100,6 +103,18 @@ there (it travels from your browser to this Worker, never through them) and pays
 Unset, there is no CORS and agents work as before.
 
 ## 4. Go live on Base
+
+Without a terminal (a kit made with the button above):
+
+1. In your copy of this repository on GitHub, open `wrangler.toml`, select the pencil, change
+   `NETWORK = "eip155:84532"` to `NETWORK = "eip155:8453"` and commit. Cloudflare builds and
+   deploys your copy again by itself.
+2. Make an API key in your own Coinbase Developer Platform account, then add its two parts as
+   secrets: Cloudflare dashboard > Workers & Pages > your Worker > Settings > Variables and
+   Secrets > Add, type Secret, once for `CDP_API_KEY_ID` and once for `CDP_API_KEY_SECRET`, then
+   Deploy.
+
+From a terminal instead:
 
 1. `NETWORK = "eip155:8453"` in `wrangler.toml`.
 2. `npx wrangler secret put CDP_API_KEY_ID` and `npx wrangler secret put CDP_API_KEY_SECRET` (your key).
@@ -252,6 +267,33 @@ What it pays makememoneynomistakes.ai, besides the fee on sales above: its route
 one for the day is used up (0.002 USDC), and the market context each build carries (0.01 USDC).
 `MMNM_PAY = "false"` turns both off: it then uses the free answer, or the last one it kept.
 
+### Start it without a terminal (v3.1)
+
+Give the Worker a `SETUP_TOKEN` secret: 32 or more random characters (generate them, do not type a
+phrase). The one-click page asks for it; later it is Cloudflare dashboard > your Worker > Settings >
+Variables and Secrets. Then open `https://<your-worker>.workers.dev/machine/setup` in a browser and
+enter it. The page is served by your own Worker: the token goes to it and nowhere else.
+
+1. **Make the machine wallet.** The Worker makes the key itself and keeps it sealed in your own KV
+   namespace, under a key derived from your `SETUP_TOKEN`: whoever reads the namespace without that
+   secret gets nothing. Tick "show me the new wallet's key once" if you want a copy. Without a copy
+   nobody can move what is left in a wallet you retire.
+2. **Send it at most 1 USDC** on Base (0.50 is plenty; it needs no ETH).
+3. **Choose topics**, or take the starter three, and save. Topics saved there win over `MACHINE_TOPICS`.
+4. It runs at 23 minutes past each hour. "Run once now" does one run on the spot, by the same rules.
+
+Know three things first. `SETUP_TOKEN` is not the upload token: the upload token, the one your
+agent holds, opens nothing on that page. Whoever does have `SETUP_TOKEN` can do everything on it,
+including replacing the wallet with one whose key they keep, which would send them the refill share
+of your sales: treat it like access to the Worker itself, and never give it to an agent. And
+changing `SETUP_TOKEN` retires the wallet (its sealed key can no longer be opened): retire it on the
+page and make a new one. Every sealed key stays in your namespace under its own name, so nothing is
+destroyed, but only the token that sealed it opens it. The machine only finds sellers on Base, so
+the kit must be on `NETWORK = "eip155:8453"` with your CDP key (step 4); the page says what is
+still missing.
+
+### From a terminal instead
+
 ```sh
 npm install
 npm run machine-key        # makes the key, stores it as the MACHINE_KEY secret, prints the address only
@@ -260,24 +302,27 @@ npm run machine-key        # makes the key, stores it as the MACHINE_KEY secret,
 Then, as the script says: add the address to `OWN_WALLETS`, send it **at most 1 USDC** (0.50 is
 plenty; it needs no ETH), set `MACHINE_TOPICS` in `wrangler.toml` (for example
 `"x402-market-pulse:market_data:pulse|trending"`: the topic, the use, and optionally words a
-route's path must contain one of) and `npx wrangler deploy`. `GET /machine` on your Worker shows
+route's path must contain one of) and `npx wrangler deploy`. A `MACHINE_KEY` secret wins over a
+wallet made on the setup page. `GET /machine` on your Worker shows
 what it holds, what it spent, what it was refilled and why it did or did not build each topic.
 
 What to know before you rely on it:
 
-- The key lives as a secret in **your** Cloudflare account. By default the script never prints it
-  and nobody can read it back, you included; `npm run machine-key -- --show` prints it once so you
-  can keep a copy. makememoneynomistakes.ai never sees it.
+- The key lives in **your** Cloudflare account: sealed in your KV namespace under your `SETUP_TOKEN`
+  (setup page) or as the `MACHINE_KEY` secret (terminal). By default it is never shown and nobody can read it back, you
+  included; the setup page's tick box, or `npm run machine-key -- --show`, shows it once so you can
+  keep a copy. makememoneynomistakes.ai never sees it.
 - **If the wallet ever holds more than 1 USDC it stops signing**, for good unless the balance comes
   back down. Anyone can send it money, and several refill sales landing in the same few seconds can
   overshoot: the 0.50 limit is checked against the chain, not locked. With a copy of the key you can
-  move the excess out yourself. Without one, retire the wallet (`npx wrangler secret delete
-  MACHINE_KEY`), make a new one, and whatever the old one held stays behind.
+  move the excess out yourself. Without one, retire the wallet (`npm run machine-key -- --replace`,
+  or a new wallet on the setup page), and whatever the old one held stays behind.
 - The 1 USDC rule rests on the balance an RPC reports: a few public ones that answer a Worker, asked
   in turn, unless you set `RPC_URL`, which is then the only one asked. Point it only at an RPC you
   trust. If none answers, `/machine` says the balance could not be read and nothing is signed.
-- Signing happens inside the Worker. If your plan's CPU limit stops the tick, `/machine` shows no
-  runs: the machine then needs the Workers Paid plan.
+- Signing happens inside the Worker, and Workers Free allows 10 ms of CPU a run. A run that pays
+  several sellers may not fit: if `/machine` shows no runs, or "Run once now" does not answer, the
+  machine needs the Workers Paid plan. A sale never signs anything and is not affected.
 - On Base Sepolia the machine starts, reads its balance and takes refills, but builds nothing: the
   routes it is offered are on Base. Its first real build happens on Base, from at most 1 USDC.
 - The answers it sells are passed on as received from the sellers it paid. Selling them on is your
@@ -293,8 +338,10 @@ What to know before you rely on it:
 - `src/cors.ts`: the CORS headers for browser buyers, kept on every `/bundle` answer.
 - `src/machine.ts`, `src/pay.ts`, `src/wallet.ts` and `machine-key.mjs`: the machine (step 9). The tick
   and its rules, the paying side of x402, the wallet with its 1 USDC rule, and the key setup.
+- `src/keystore.ts` and `src/setup-page.ts`: the setup page at `/machine/setup` and the sealed key
+  it keeps in your KV namespace (step 9, without a terminal).
 - `refresh-check.mjs` and `refresh-costs.example.json`: the refresh-when-paid check (step 7) and the
   catalog (step 8).
-- `wrangler.toml`: public config only (`DISPLAY_NAME` for your results row). Secrets: `PAY_TO`, `UPLOAD_TOKEN`, and on mainnet
-  `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET`.
+- `wrangler.toml`: public config only (`DISPLAY_NAME` for your results row). Secrets: `PAY_TO`, `UPLOAD_TOKEN`, `SETUP_TOKEN` (the machine's
+  setup page), and on mainnet `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET`.
 - `.dev.vars.example`: the values the deploy page asks for; copy it to `.dev.vars` for local runs.
