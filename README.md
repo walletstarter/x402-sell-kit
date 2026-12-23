@@ -430,6 +430,19 @@ What to know before you rely on it:
   call and your responsibility, exactly as with a bundle you upload yourself.
 - Nothing here promises a sale. A machine nobody pays simply stops after its first build.
 
+## What changed in v3.3.2 (2026-12-23)
+
+- **One bundle starting no longer turns buyers away from the others.** Each bundle's route starts on
+  its first request after a deploy or a quiet spell, by asking the facilitator what it supports. All
+  routes shared one record of the answer, and a starting route emptied it first: until the
+  facilitator answered, the routes already selling answered 500 or 503, and if it failed to answer
+  they went on doing so until some route started cleanly. Nobody was charged for a refused read. Each
+  route now keeps its own record.
+- Nothing to set, and no new call to the facilitator. Every earlier version has this, v1 included. To
+  fix an older kit without upgrading it, in `src/index.ts` delete the line
+  `let server: x402ResourceServer | null = null;` and, inside `paywallFor`, change
+  `server ??= new x402ResourceServer(` to `const server = new x402ResourceServer(`. Then deploy.
+
 ## What changed in v3.3.1 (2026-12-22)
 
 Fixes from an independent check of v3.3. No new setting, and nothing to do after you deploy it.

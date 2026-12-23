@@ -288,8 +288,11 @@ const topicOf = (c: { req: { query(name: string): string | undefined }; env: Env
 // read in twenty, when the terms say your wallet pays the fee) paid to FEE_TO. The Bazaar lists a
 // route by its bare path, query dropped, so `/bundle?topic=x` is never its own listing; `/bundle/x`
 // lists each bundle on its own, with its own description, and that is what README step 5 pays for.
+// v3.3.2: each paywall has its OWN resource server; never share one. A paywall that starts empties its
+// server's record of what the facilitator supports, then waits for the facilitator to say it again. On
+// a shared server every other route answered buyers with an error during that wait, and went on doing
+// so if the facilitator failed to answer. It costs nothing: each paywall asked the facilitator anyway.
 const paywalls = new Map<string, ReturnType<typeof paymentMiddleware>>();
-let server: x402ResourceServer | null = null;
 
 function paywallFor(env: Env, route: 'GET /bundle' | `GET /bundle/${string}`, topic: string, payTo: string, charge: bigint): ReturnType<typeof paymentMiddleware> {
   // v2.2: the price is part of the key: a topic's own price, and the ?topic= form serves topics at different prices.
@@ -297,7 +300,7 @@ function paywallFor(env: Env, route: 'GET /bundle' | `GET /bundle/${string}`, to
   const have = paywalls.get(key);
   if (have) return have;
   readConfig(env);
-  server ??= new x402ResourceServer(facilitator(env))
+  const server = new x402ResourceServer(facilitator(env))
     .register(env.NETWORK as `${string}:${string}`, new ExactEvmScheme())
     .registerExtension(bazaarResourceServerExtension);
   const byQuery = route === 'GET /bundle';
