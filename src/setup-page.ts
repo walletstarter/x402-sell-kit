@@ -84,6 +84,7 @@ function show(s){
     check(list,true,'This kit is on Base (real money).');
     if(!s.checks.cdp_keys)check(list,false,'It has no CDP key, so no sale can settle. To fix it, '+keyHow);
     else if(s.checks.cdp_error)check(list,false,'Coinbase did not accept your CDP key, so no sale can settle. It said: '+String(s.checks.cdp_error).replace(/[.\\s]+$/,'')+'. Check that both parts were pasted whole, then add them again as secrets and Deploy.');
+    else if(s.checks.cdp_tried===false)check(list,false,'It has a CDP key, but this kit could not try it against Coinbase. Your first sale is the test: if it fails, the buyer is told nothing was charged.');
     else check(list,true,'Your CDP key works: Coinbase accepted it.');
   }else if(s.network_auto){
     check(list,false,'This kit is on Base Sepolia (test money), and the machine only finds sellers on Base. It goes live on Base by itself once it has your CDP key, without a terminal: '+keyHow);

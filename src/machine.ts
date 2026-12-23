@@ -48,6 +48,12 @@ export const MAX_FIRST_FAILS = 3;
 export const ROUTES_FRESH_HOURS = 24;
 /** One run at a time: a run that started less than this long ago, by the clock or by the setup page, makes the next one stand down. */
 export const RUN_GAP_MS = 60_000;
+/**
+ * v3.3.1: a run holds the machine for this long at most. While it does, no other run starts (the
+ * hourly one or "Run once now"), so two runs never write over each other's records; a run that died
+ * lets go when this passes. Far longer than a run can take: its requests time out within minutes.
+ */
+export const RUN_LEASE_MS = 10 * 60_000;
 /** Growing (v3.3). A topic has earned a new one after at least this many sales since it last grew, worth at least one run's limit. */
 export const GROW_MIN_SALES = 3;
 /** The machine looks for a new topic at most this often. */
@@ -59,6 +65,14 @@ export const GROW_MAX_DEFAULT = 3;
 export const GROW_MAX_LIMIT = 12;
 /** Topics in all, yours and its own. */
 export const MAX_TOPICS = 20;
+/**
+ * v3.3.1: how far a seller's own word counts when the machine ranks what to add. The payer counts in
+ * the routes list are what each seller's facilitator reports. One route's count is believed up to
+ * three times the independent payers the origin itself has seen pay that seller, and up to this many
+ * for a seller it has seen none for.
+ */
+export const GROW_PAYERS_PER_SEEN = 3;
+export const GROW_PAYERS_UNSEEN = 25;
 const ROUTES_TTL_SECONDS = 7 * 24 * 3600;
 const PER_SOURCE_CHARS = 24_000;
 const MAX_BUNDLE_BYTES = 100_000;
@@ -112,6 +126,12 @@ const int = (v: string | undefined, fallback: number, min: number, max: number):
   if (!/^\d{1,4}$/.test(t)) return fallback;
   return Math.min(max, Math.max(min, Number(t)));
 };
+/** GROW_MAX_TOPICS: unset means the default; a whole number is taken up to the limit; anything else ("off", "-1", "none") means 0, never the default. */
+const growMax = (v: string | undefined): number => {
+  const t = (v ?? '').trim();
+  if (t === '') return GROW_MAX_DEFAULT;
+  return /^\d{1,4}$/.test(t) ? Math.min(GROW_MAX_LIMIT, Number(t)) : 0;
+};
 const units = (v: string | undefined, fallback: bigint, max: bigint): bigint => {
   const u = v === undefined ? null : atomic(v);
   const use = u ?? fallback;
@@ -147,7 +167,7 @@ export function machineConfig(vars: MachineVars): MachineConfig {
     refreshHours: int(vars.REFRESH_HOURS, 24, 1, 720),
     refillOneIn: int(vars.REFILL_ONE_IN, 4, 0, 1000),
     refillBelow: units(vars.REFILL_BELOW_USDC, REFILL_MAX_BELOW, REFILL_MAX_BELOW),
-    growMax: int(vars.GROW_MAX_TOPICS, GROW_MAX_DEFAULT, 0, GROW_MAX_LIMIT),
+    growMax: growMax(vars.GROW_MAX_TOPICS),
   };
 }
 
@@ -179,6 +199,8 @@ export interface GrownTopic extends MachineTopic {
 export interface MachineState {
   runs: number;
   last_run_at: string | null;
+  /** v3.3.1: until when the run that started last holds the machine; null once it finished. */
+  running_until: string | null;
   last_note: string | null;
   /** The wallet's USDC as the tick last read it onchain, less what it has signed since. */
   balance_units: string | null;
@@ -214,7 +236,7 @@ const iso = (v: unknown): string | null => (typeof v === 'string' && !Number.isN
 const whole = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
 export const emptyState = (): MachineState => ({
-  runs: 0, last_run_at: null, last_note: null, balance_units: null, balance_at: null, spent_units_total: '0', received_units_total: '0', topics: {},
+  runs: 0, last_run_at: null, running_until: null, last_note: null, balance_units: null, balance_at: null, spent_units_total: '0', received_units_total: '0', topics: {},
   grown: [], grow_marks: {}, grew_at: null, grow_note: null, grow_skip: [], grow_avoid: [],
 });
 
@@ -247,6 +269,7 @@ export async function loadState(store: Pick<MachineStore, 'get'>): Promise<Machi
   return {
     runs: whole(v.runs),
     last_run_at: iso(v.last_run_at),
+    running_until: iso(v.running_until),
     last_note: typeof v.last_note === 'string' ? v.last_note.slice(0, 300) : null,
     balance_units: typeof v.balance_units === 'string' && /^\d{1,30}$/.test(v.balance_units) ? v.balance_units : null,
     balance_at: iso(v.balance_at),
@@ -276,7 +299,8 @@ const hoursBetween = (from: string, to: Date): number => (to.getTime() - Date.pa
 
 /**
  * Whether a topic may be built now. First build: yes (the seed pays), MAX_FIRST_FAILS tries that paid
- * something in all (a try that signed nothing is tried again at the next tick).
+ * something in all (a try that signed nothing is not one of them; it waits RETRY_HOURS like any try,
+ * unless the routes list gave no answer at all, which is asked again at the next run).
  * After that: not within RETRY_HOURS of the last attempt, not while the bundle is younger than
  * `refreshHours`, and only once the topic sold at least once since the last build and those sales
  * brought in at least what that build cost plus whatever failed attempts spent since. Pure.
@@ -307,10 +331,12 @@ export interface RoutePick {
  * none of `never` (your wallets, the machine's, the fee address), never a sell kit's /bundle route,
  * and one route per host and per recipient. With `match` words, only routes whose path contains one
  * of them; without, routes that only tell the time or echo are skipped. For a topic the machine added
- * itself (v3.3): never a route whose path contains an `avoid` word, and (`noTrivial`) never one that
- * only tells the time, whatever its words. Pure; anything malformed is skipped.
+ * itself (v3.3): never a route whose path contains an `avoid` word, (`noTrivial`) never one that only
+ * tells the time, whatever its words, (`whole`, v3.3.1) a plain word must be a whole word of the
+ * path ("gas" is in /base-gas, not in /pegasus), and never a route in `skip` (the ones a topic with
+ * no words takes). Pure; anything malformed is skipped.
  */
-export function pickRoutes(items: unknown, opts: { network: string; perSource: bigint; never: ReadonlySet<string>; max: number; match?: readonly string[]; avoid?: readonly string[]; noTrivial?: boolean }): RoutePick[] {
+export function pickRoutes(items: unknown, opts: { network: string; perSource: bigint; never: ReadonlySet<string>; max: number; match?: readonly string[]; avoid?: readonly string[]; noTrivial?: boolean; whole?: boolean; skip?: ReadonlySet<string> }): RoutePick[] {
   const out: RoutePick[] = [];
   const hosts = new Set<string>();
   const paid = new Set<string>();
@@ -318,7 +344,9 @@ export function pickRoutes(items: unknown, opts: { network: string; perSource: b
     if (out.length >= opts.max) break;
     const e = callable(r, opts);
     if (!e || hosts.has(e.url.host) || paid.has(e.payTo)) continue;
-    if (opts.match?.length ? !opts.match.some((w) => e.path.includes(w)) : TRIVIAL.test(e.path)) continue;
+    if (opts.skip?.has(e.url.href)) continue;
+    const asks = (w: string): boolean => (opts.whole && /^[a-z0-9]+$/.test(w) ? pathWords(e.path).includes(w) : e.path.includes(w));
+    if (opts.match?.length ? !opts.match.some(asks) : TRIVIAL.test(e.path)) continue;
     if ((opts.noTrivial && TRIVIAL.test(e.path)) || opts.avoid?.some((w) => e.path.includes(w))) continue;
     hosts.add(e.url.host);
     paid.add(e.payTo);
@@ -326,6 +354,9 @@ export function pickRoutes(items: unknown, opts: { network: string; perSource: b
   }
   return out;
 }
+
+/** The words of a path: its runs of letters and digits, in order. */
+const pathWords = (path: string): string[] => path.split(/[^a-z0-9]+/).filter(Boolean);
 
 interface Callable {
   url: URL;
@@ -336,6 +367,8 @@ interface Callable {
   seller: string | null;
   /** Payers the directory reports for this route over 30 days (the seller's facilitator's count: a hint, not proof). */
   payers: number;
+  /** Independent payers the origin itself has seen pay this seller (its own count, from the chain). */
+  seen: number;
 }
 
 /** One item of the routes list as a route the machine may call at all (pickRoutes says which of them it does), or null. Pure. */
@@ -356,7 +389,7 @@ function callable(r: unknown, opts: { network: string; perSource: bigint; never:
   const seller = isObj(r.seller) ? r.seller : {};
   if (seller.verdict !== 'LEGIT') return null;
   const reported = isObj(r.directory_reported) ? r.directory_reported : {};
-  return { url, path, payTo: r.pay_to.toLowerCase(), amount, seller: typeof seller.name === 'string' ? seller.name.slice(0, 80) : null, payers: whole(reported.payers_30d) };
+  return { url, path, payTo: r.pay_to.toLowerCase(), amount, seller: typeof seller.name === 'string' ? seller.name.slice(0, 80) : null, payers: whole(reported.payers_30d), seen: whole(seller.payer_clusters) };
 }
 
 /**
@@ -414,48 +447,85 @@ export function growthParent(a: { config: Pick<MachineConfig, 'topics' | 'growMa
   return { why: `no topic has earned a new one yet: ${best.fact.topic} is closest, with ${best.since} sale${best.since === 1 ? '' : 's'} worth ${usdcString(best.earned)} of ${usdcString(config.perRun)} USDC since it last grew (it takes ${GROW_MIN_SALES} or more)` };
 }
 
+/**
+ * The routes a topic of this kit with no words takes in a use (v3.3.1): the first `sources` the machine
+ * may call, as its own build picks them. An addition never takes one of these. Empty when every topic
+ * in that use has words.
+ */
+export function wordlessTakes(items: unknown, opts: { use: string; network: string; perSource: bigint; never: ReadonlySet<string>; sources: number; topics: readonly MachineTopic[] }): Set<string> {
+  if (!opts.topics.some((t) => t.use === opts.use && t.match.length === 0)) return new Set();
+  return new Set(pickRoutes(items, { network: opts.network, perSource: opts.perSource, never: opts.never, max: Math.max(1, opts.sources) }).map((p) => p.url));
+}
+
+/** Whether a run is under way now (v3.3.1): the one that started last still holds the machine. */
+export const runUnderWay = (state: Pick<MachineState, 'running_until'>, now: Date): boolean => state.running_until !== null && now.getTime() < Date.parse(state.running_until);
+
 /** Words that say nothing about what a route sells. */
-const PLAIN = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'x402', 'paid', 'free', 'get', 'json', 'data', 'info', 'list', 'all', 'the', 'and', 'for', 'latest', 'public', 'index', 'agent', 'agents', 'echo', 'ping', 'time', 'health', 'status', 'hello', 'test', 'version', 'uptime']);
+const PLAIN = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'x402', 'paid', 'free', 'get', 'json', 'data', 'info', 'list', 'all', 'the', 'and', 'for', 'latest', 'public', 'index', 'agent', 'agents', 'echo', 'ping', 'time', 'health', 'status', 'hello', 'test', 'version', 'uptime',
+  'now', 'new', 'live', 'today', 'daily', 'hourly', 'current', 'realtime', 'feed', 'stream', 'query', 'search', 'check', 'lookup', 'fetch', 'read', 'view', 'full', 'lite', 'pro', 'basic', 'premium', 'demo', 'sample', 'default', 'main', 'home',
+  'tick', 'scan', 'scanner', 'stats', 'history', 'summary', 'report', 'overview', 'detail', 'details']);
+/** Words a seller's path must not put into the name of a topic of YOURS (v3.3.1): a pitch is not a topic. */
+const LOADED = new Set(['buy', 'sell', 'pump', 'dump', 'moon', 'airdrop', 'giveaway', 'win', 'winner', 'bonus', 'casino', 'bet', 'bets', 'betting', 'gamble', 'profit', 'profits', 'guaranteed', 'rich', 'scam', 'porn', 'sex', 'xxx', 'nsfw']);
 
 /**
  * The topic to add in `use` (v3.3), from the routes list alone. It reads the routes the machine may
- * call that only tell no time and that no topic of this kit in that use takes yet (`topics`' words,
- * and `avoid`: the words of additions you removed), and takes the word in their paths whose routes
- * the directory reports the most payers for over 30 days: buyers already pay for it. Ties: the word
- * more sellers share, then the one on more routes, then the one listed first, then the alphabet. A
- * word is 3 to 24 letters or digits that says something (not "api", "v1", a number, or the use's own
- * name). The topic is named after the use and the word ("market-data-funding") and asks for that
- * word; a word found on one route only becomes that route's own name ("market-data-kalshi-scanner").
+ * call that tell more than the time and that no topic of this kit in that use takes yet (by their
+ * words; a topic with no words takes the first routes of the list, and those are left out too, here
+ * and when the addition is built; and `avoid`, the words of additions you removed), and takes ONE
+ * WORD of their paths.
+ *
+ * Which word (v3.3.1; a seller writes its own paths and its facilitator reports its own payer counts,
+ * so neither decides alone): first the word the most sellers share, counted by recipient, so one
+ * seller cannot outvote two. Then the word whose routes report the most payers over 30 days, each
+ * route believed only up to GROW_PAYERS_PER_SEEN times the payers the origin itself has seen pay that
+ * seller (GROW_PAYERS_UNSEEN for a seller it has seen none for). Then the word on more routes, the
+ * one listed first, the one that comes first in its path, the alphabet.
+ *
+ * A word is 3 to 24 letters or digits that says something: not "api" or "v1", not a number, not the
+ * use's own name, not a pitch ("buy", "win"). The topic is named after the use and that one word
+ * ("market-data-funding"); a word found on one route only may keep the word that follows it there
+ * ("market-data-open-interest"): two words at most, never a phrase of a seller's. It asks for a
+ * single word as a whole word.
  * `avoid` in the answer is what its bundle must never take. Null when there is nothing new. Pure.
  */
-export function nextTopic(items: unknown, opts: { use: string; network: string; perSource: bigint; never: ReadonlySet<string>; topics: readonly MachineTopic[]; avoid?: readonly string[]; names: ReadonlySet<string> }): (MachineTopic & { avoid: string[] }) | null {
+export function nextTopic(items: unknown, opts: { use: string; network: string; perSource: bigint; never: ReadonlySet<string>; sources: number; topics: readonly MachineTopic[]; avoid?: readonly string[]; names: ReadonlySet<string> }): (MachineTopic & { avoid: string[] }) | null {
   if (!USE.test(opts.use)) return null;
-  const used = [...new Set([...opts.topics.filter((t) => t.use === opts.use).flatMap((t) => t.match), ...(opts.avoid ?? [])])];
-  const own = new Set(opts.use.split(/[^a-z0-9]+/));
-  const found = new Map<string, { sellers: Set<string>; routes: number; payers: number; first: number; last: string }>();
+  const here = opts.topics.filter((t) => t.use === opts.use);
+  const used = [...new Set([...here.flatMap((t) => t.match), ...(opts.avoid ?? [])])];
+  // A topic with no words takes the first routes of the list: those are taken too (v3.3.1).
+  const taken = wordlessTakes(items, { ...opts, topics: here });
+  const avoid = used.slice(-60);
+  const own = new Set(pathWords(opts.use));
+  const says = (word: string): boolean => word.length >= 3 && word.length <= 24 && !/^\d+$/.test(word) && !PLAIN.has(word) && !LOADED.has(word) && !own.has(word);
+  const found = new Map<string, { sellers: Set<string>; routes: number; payers: number; first: number; at: number; pair: string | null }>();
   let n = 0;
   for (const r of Array.isArray(items) ? items : []) {
     const e = callable(r, opts);
-    if (!e || TRIVIAL.test(e.path) || used.some((w) => e.path.includes(w))) continue;
-    const at = n++;
-    const last = e.path.split('/').filter(Boolean).pop() ?? '';
-    for (const word of new Set(e.path.split(/[^a-z0-9]+/))) {
-      if (word.length < 3 || word.length > 24 || /^\d+$/.test(word) || PLAIN.has(word) || own.has(word) || used.some((w) => w.includes(word))) continue;
-      const f = found.get(word) ?? { sellers: new Set<string>(), routes: 0, payers: 0, first: at, last };
+    if (!e || TRIVIAL.test(e.path) || taken.has(e.url.href) || avoid.some((w) => e.path.includes(w))) continue;
+    const first = n++;
+    const believed = Math.min(e.payers, e.seen > 0 ? e.seen * GROW_PAYERS_PER_SEEN : GROW_PAYERS_UNSEEN);
+    const inPath = pathWords(e.path);
+    for (const word of new Set(inPath)) {
+      if (!says(word) || used.some((w) => w.includes(word))) continue;
+      // The word after it, when the path joins the two with a hyphen and it says something too ("open-interest").
+      const after = inPath[inPath.indexOf(word) + 1];
+      const pair = after !== undefined && says(after) && e.path.includes(`${word}-${after}`) && !used.some((w) => w.includes(after)) ? `${word}-${after}` : null;
+      const f = found.get(word) ?? { sellers: new Set<string>(), routes: 0, payers: 0, first, at: inPath.indexOf(word), pair };
       f.sellers.add(e.payTo);
       f.routes += 1;
-      f.payers += e.payers;
+      f.payers += believed;
       found.set(word, f);
     }
   }
   const prefix = opts.use.replace(/_/g, '-');
-  const ranked = [...found].map(([word, f]) => ({ word, ...f })).sort((x, y) => y.payers - x.payers || y.sellers.size - x.sellers.size || y.routes - x.routes || x.first - y.first || (x.word < y.word ? -1 : 1));
+  const ranked = [...found]
+    .map(([word, f]) => ({ word, ...f }))
+    .sort((x, y) => y.sellers.size - x.sellers.size || y.payers - x.payers || y.routes - x.routes || x.first - y.first || x.at - y.at || (x.word < y.word ? -1 : 1));
   for (const c of ranked) {
-    // A word on one route only: that route's own name says more than the word ("solana-priority-fee", not "fee").
-    const asks = c.routes === 1 && WORD.test(c.last) && !PLAIN.has(c.last) && !own.has(c.last) ? [c.last, c.word] : [c.word];
-    for (const ask of asks) {
-      const topic = `${prefix}-${ask}`;
-      if (TOPIC.test(topic) && !opts.names.has(topic)) return { topic, use: opts.use, match: [ask], avoid: used.slice(-60) };
+    // A word on one route only may keep the word that follows it there: two words at most, never a phrase.
+    for (const word of c.routes === 1 && c.pair !== null && c.pair.length <= 24 ? [c.pair, c.word] : [c.word]) {
+      const topic = `${prefix}-${word}`;
+      if (TOPIC.test(topic) && !opts.names.has(topic)) return { topic, use: opts.use, match: [word], avoid };
     }
   }
   return null;
@@ -598,11 +668,16 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   const state = await loadState(store);
   const since = state.last_run_at === null ? Infinity : now.getTime() - Date.parse(state.last_run_at);
   if (since >= 0 && since < RUN_GAP_MS) return { acted: false, topic: null, bought: 0, spent: 0n, note: 'another run started less than a minute ago: this one stood down' };
+  // v3.3.1: a run that is still under way holds the machine. Two runs writing their records over each
+  // other could lose one's, and a topic would be paid for again with no sale behind it.
+  if (runUnderWay(state, now)) return { acted: false, topic: null, bought: 0, spent: 0n, note: 'another run is still under way: this one stood down' };
   state.runs += 1;
   state.last_run_at = now.toISOString();
+  state.running_until = new Date(now.getTime() + RUN_LEASE_MS).toISOString();
   // Claimed before anything else happens, so a second run starting now sees it. If this write fails, the run stops here.
   await store.put(STATE_KEY, JSON.stringify(state));
   const done = async (report: RunReport): Promise<RunReport> => {
+    state.running_until = null;
     state.last_note = report.note.slice(0, 300);
     await store.put(STATE_KEY, JSON.stringify(state));
     return report;
@@ -626,6 +701,15 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   if (!check.ok) return idle(check.reason);
   if (!config.topics.length && !state.grown.length) return idle('no MACHINE_TOPICS set');
 
+  // v3.3.1: an addition gets ONE build that pays. One whose build paid and gave nothing to sell (or
+  // that died half way, which is recorded as a paid try before anything is signed) is dropped here and
+  // never added again: so an addition costs one run at most, and the next waits for new sales.
+  for (const g of [...state.grown]) {
+    const rec = state.topics[g.topic];
+    if (rec && rec.built_at === null && rec.fails >= 1 && !config.topics.some((t) => t.topic === g.topic) && pruneGrown(state, g.topic)) {
+      state.grow_note = `dropped ${g.topic}: its one build paid and gave nothing to sell`;
+    }
+  }
   // The first topic that is due, in the order you listed them, then the ones the machine added (v3.3).
   const topics = allTopics(config, state);
   const yours: string[] = [];
@@ -657,6 +741,9 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     // Nothing of what it has is due: has a topic's sales paid for a new one (v3.3)? Decided from the
     // sales it counted and the routes list alone; nothing is signed here.
     const nothing = yours.length ? `nothing is due; left alone because you uploaded them yourself: ${yours.join(', ')}` : 'nothing is due';
+    // v3.3.1: only sales made since the machine built a topic count towards growing. A topic it built
+    // before it kept this count (a kit that was upgraded) starts counting here, at what it has sold so far.
+    for (const f of facts) if (f.built && !Object.hasOwn(state.grow_marks, f.topic)) state.grow_marks[f.topic] = f.sold;
     const grow = growthParent({ config, state, facts, now });
     if ('why' in grow) {
       state.grow_note = grow.why;
@@ -669,7 +756,7 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     const names = new Set([...topics.map((t) => t.topic), ...Object.keys(state.topics), ...state.grow_skip]);
     let child: (MachineTopic & { avoid: string[] }) | null = null;
     for (let i = 0; i < 4 && !child; i++) {
-      const next = nextTopic(looked.items, { use: grow.parent.use, network: deps.chain.network, perSource: config.perSource, never, topics, avoid: state.grow_avoid, names });
+      const next = nextTopic(looked.items, { use: grow.parent.use, network: deps.chain.network, perSource: config.perSource, never, sources: config.sources, topics, avoid: state.grow_avoid, names });
       if (!next) break;
       // A name something is already stored under (a bundle you uploaded) is yours: the next word, then.
       if ((await store.getWithMetadata(next.topic)).value !== null) names.add(next.topic);
@@ -693,6 +780,8 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   const started = signer.remaining;
   const buyDeps: BuyDeps = { fetch: deps.fetch, signer, chain: deps.chain, now: deps.clock, random32: deps.random32 };
   const was = state.topics[building.topic];
+  // A topic the machine added itself keeps to what it was added as: no route another topic's words take, none that only tells the time.
+  const itsOwn = config.topics.some((t) => t.topic === building.topic) ? undefined : state.grown.find((g) => g.topic === building.topic);
   // Written BEFORE anything is signed: if this run dies half way (a seller that hangs, a platform
   // limit, a failed write later), the topic still carries a failed try that cost the whole run limit,
   // so it waits RETRY_HOURS and its sales must cover that much more. If this write fails, nothing is signed.
@@ -707,15 +796,35 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
   state.last_note = `building ${building.topic}`;
   await store.put(STATE_KEY, JSON.stringify(state));
   /**
-   * A failed attempt. One that signed nothing (no routes answer, no route to call) cannot drain the
-   * wallet, so it leaves the topic as it was and the next tick tries again. One that paid is a failed
-   * try: it waits RETRY_HOURS, is one of the MAX_FIRST_FAILS, and what it spent is added to what the
-   * topic's sales must cover before the next refresh.
+   * A failed attempt. One that signed nothing cannot drain the wallet: it owes nothing and is not
+   * one of the MAX_FIRST_FAILS. When the routes list gave no answer at all (`noAnswer`: the origin was
+   * down or asked for money), the topic is left as it was and the next run asks again. When the list
+   * answered and nothing in it could be called for this topic, it is a try, and waits RETRY_HOURS
+   * like any other, so the next run goes on to the next topic (v3.3.1: before, such a topic was asked
+   * for again at every run, and no topic after it was ever built).
+   * One that paid is a failed try: it waits RETRY_HOURS, is one of the MAX_FIRST_FAILS, and what it
+   * spent is added to what the topic's sales must cover before the next refresh.
    */
-  const failed = (spent: bigint): void => {
-    if (spent === 0n) {
+  const failed = (spent: bigint, noAnswer = false): void => {
+    if (spent === 0n && noAnswer) {
       state.topics = Object.fromEntries(Object.entries(state.topics).filter(([name]) => name !== building.topic));
       if (was) state.topics[building.topic] = was;
+      return;
+    }
+    if (spent === 0n) {
+      state.topics[building.topic] = {
+        built_at: was?.built_at ?? null,
+        tried_at: now.toISOString(),
+        cost_units: was?.cost_units ?? '0',
+        fails: was?.fails ?? 0,
+        sources: was?.sources ?? 0,
+        reads_at_build: was?.reads_at_build ?? 0,
+      };
+      return;
+    }
+    // An addition's one build paid and gave nothing to sell: it is dropped, and never added again.
+    if (itsOwn && !was?.built_at && pruneGrown(state, building.topic)) {
+      state.grow_note = `dropped ${building.topic}: its one build paid ${usdcString(spent)} USDC and gave nothing to sell`;
       return;
     }
     state.topics[building.topic] = {
@@ -736,14 +845,15 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
 
   // A topic added in this run is built from the routes answer that named it.
   const routes = looked ?? (await routesFor(deps, building.use));
-  // A topic the machine added itself keeps to what it was added as: no route another topic's words take, none that only tells the time.
-  const itsOwn = config.topics.some((t) => t.topic === building.topic) ? undefined : state.grown.find((g) => g.topic === building.topic);
-  const picks = pickRoutes(routes.items, { network: deps.chain.network, perSource: config.perSource, never, max: config.sources, match: building.match, ...(itsOwn ? { avoid: itsOwn.avoid, noTrivial: true } : {}) });
+  const picks = pickRoutes(routes.items, {
+    network: deps.chain.network, perSource: config.perSource, never, max: config.sources, match: building.match,
+    ...(itsOwn ? { avoid: itsOwn.avoid, noTrivial: true, whole: true, skip: wordlessTakes(routes.items, { use: building.use, network: deps.chain.network, perSource: config.perSource, never, sources: config.sources, topics }) } : {}),
+  });
   if (!picks.length) {
     const spent = settle();
-    failed(spent);
     // Say which it was: the routes list gave no answer at all, or it answered and nothing in it fits this topic.
     const empty = !Array.isArray(routes.items) || routes.items.length === 0;
+    failed(spent, empty && Boolean(routes.why));
     return done({ acted: true, topic: building.topic, bought: 0, spent, note: `no route to call for ${building.use} right now${empty && routes.why ? ` (the routes list gave ${routes.why})` : ''}` });
   }
 
@@ -787,6 +897,8 @@ async function run(deps: MachineDeps, secret: Uint8Array, address: string): Prom
     metadata: { updated_at: now.toISOString(), reads_at_upload: building.count, ...(building.storedCharge !== undefined ? { price_usdc: building.storedCharge } : {}), machine: true },
   });
   state.topics[building.topic] = { built_at: now.toISOString(), tried_at: now.toISOString(), cost_units: spent.toString(), fails: 0, sources: kept.length, reads_at_build: building.count };
+  // v3.3.1: growing counts a topic's sales from its first machine build on, never what was sold under its name before.
+  if (!Object.hasOwn(state.grow_marks, building.topic)) state.grow_marks[building.topic] = building.count;
   return done({ acted: true, topic: building.topic, bought: kept.length, spent, note: `${added ? 'added and ' : ''}built ${building.topic} from ${kept.length} source${kept.length === 1 ? '' : 's'} for ${usdcString(spent)} USDC` });
 }
 
@@ -821,6 +933,8 @@ export function machineStatus(state: MachineState, config: MachineConfig, addres
     balance_at: state.balance_at,
     runs: state.runs,
     last_run_at: state.last_run_at,
+    // v3.3.1: until when a run under way holds the machine; null when none is.
+    run_under_way_until: state.running_until,
     last_note: state.last_note,
     spent_usdc_total: usdc(state.spent_units_total),
     received_usdc_total: usdc(state.received_units_total),

@@ -31,7 +31,7 @@ import { DEFAULT_MMNM_ORIGIN, FEE_TO, type FeeTerms, feeTerms, isFeeRead, KIT_VE
 import { countSale, readCount, salesSince } from './sales';
 import { atomic, topicPrice, topicPriceParam, usdcString } from './price';
 import { addressRecord, CONFIG_KEY, GROW_KEY, loadRecord, MADE_PREFIX, openKey, OWN_KEY, parseOwnWallets, readRecord, savedGrowMax, savedOwnWallets, savedTopics, sealKey, usableSecret, walletOnRecord, WALLET_KEY } from './keystore';
-import { GROW_MAX_LIMIT, GROW_MIN_SALES, isRefillRead, loadState, machineConfig, machineStatus, parseTopics, pruneGrown, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
+import { GROW_MAX_LIMIT, GROW_MIN_SALES, isRefillRead, loadState, machineConfig, machineStatus, parseTopics, pruneGrown, runUnderWay, REFILL_MAX_CHARGE_UNITS, runMachine, STATE_KEY, usdcBalance, USES, wantsRefill } from './machine';
 import { signedRecipient } from './pay';
 import { setupPage } from './setup-page';
 import { CAP_UNITS, CHAINS, newKey, toHex } from './wallet';
@@ -146,16 +146,19 @@ function facilitator(env: Env): HTTPFacilitatorClient {
  * key works. A string: why not, with the key's own text taken out. Asked at most once a minute per
  * isolate and key; never asked on Base Sepolia, whose facilitator needs no key.
  */
-let keyChecked: { at: number; id: string; why: string | null } | null = null;
-async function cdpKeyProblem(env: Env): Promise<string | null> {
+let keyChecked: { at: number; id: string; why: string | null; tried: boolean } | null = null;
+async function cdpKeyProblem(env: Env): Promise<{ why: string | null; tried: boolean }> {
   const id = keyPart(env.CDP_API_KEY_ID) ?? '';
   const now = Date.now();
-  if (keyChecked && keyChecked.id === id && now - keyChecked.at < 60_000) return keyChecked.why;
+  if (keyChecked && keyChecked.id === id && now - keyChecked.at < 60_000) return { why: keyChecked.why, tried: keyChecked.tried };
   let why: string | null = null;
+  // v3.3.1: "it works" is said only when Coinbase was really asked. A client with no such call was not tried.
+  let tried = false;
   try {
     // The client's own call for what the facilitator supports: it carries the key, so a refused key fails here.
     const client = facilitator(env) as unknown as { getSupported?: () => Promise<unknown> };
     if (typeof client.getSupported === 'function') {
+      tried = true;
       await Promise.race([
         client.getSupported(),
         new Promise((_, no) => setTimeout(() => no(new Error('Coinbase did not answer within 12 seconds. Reload to ask again.')), 12_000)),
@@ -166,8 +169,8 @@ async function cdpKeyProblem(env: Env): Promise<string | null> {
     for (const part of [keyPart(env.CDP_API_KEY_SECRET), keyPart(env.CDP_API_KEY_ID)]) if (part) text = text.split(part).join('[your key]');
     why = text.replace(/\s+/g, ' ').slice(0, 300);
   }
-  keyChecked = { at: now, id, why };
-  return why;
+  keyChecked = { at: now, id, why, tried };
+  return { why, tried };
 }
 
 /** Constant-time comparison for the upload token. */
@@ -514,6 +517,7 @@ app.get('/machine/setup/state', async (c) => {
       : null;
   const live = env.NETWORK === 'eip155:8453';
   const keyed = hasCdpKey(env);
+  const cdp = live && keyed ? await cdpKeyProblem(env) : null;
   return c.json({
     kit_version: KIT_VERSION,
     network: env.NETWORK,
@@ -523,7 +527,9 @@ app.get('/machine/setup/state', async (c) => {
       real_money: live,
       cdp_keys: keyed,
       // v3.2: the key is tried, not only found. null = it works (or there is none to try); a string = why the facilitator will not take it.
-      cdp_error: live && keyed ? await cdpKeyProblem(env) : null,
+      cdp_error: cdp?.why ?? null,
+      // v3.3.1: false = there is a key and this kit had no way to try it, so nothing is claimed about it.
+      cdp_tried: cdp?.tried ?? false,
       list_cors: allowedOrigins(env.CORS_ORIGINS).includes(listPage(env)),
       uploads: uploadsOn(env),
     },
@@ -658,7 +664,10 @@ app.post('/machine/setup/prune', async (c) => {
   const topic = typeof body === 'object' && body !== null ? (body as Record<string, unknown>).topic : null;
   if (typeof topic !== 'string' || !TOPIC.test(topic)) return c.json({ error: 'send {"topic": "<the name of a topic the machine added>"}' }, 400);
   const state = await loadState(c.env.BUNDLES);
-  if (!pruneGrown(state, topic)) return c.json({ error: `The machine did not add a topic named ${topic}. Topics of your own are removed in the list of what it builds.` }, 404);
+  if (!state.grown.some((g) => g.topic === topic)) return c.json({ error: `The machine did not add a topic named ${topic}. Topics of your own are removed in the list of what it builds.` }, 404);
+  // v3.3.1: a run writes its records when it ends, and would write this removal away. Wait for it.
+  if (runUnderWay(state, new Date())) return c.json({ error: 'The machine is in the middle of a run. Press Remove again in a minute.' }, 409);
+  pruneGrown(state, topic);
   await c.env.BUNDLES.put(STATE_KEY, JSON.stringify(state));
   // Its bundle goes off sale too, unless something of yours is stored under that name.
   const have = await c.env.BUNDLES.getWithMetadata<BundleMeta & { machine?: boolean }>(topic);
@@ -778,7 +787,8 @@ async function paid(c: Context<App>, next: Next, topic: string, route: 'GET /bun
   // Count the sale only once it settled: a 200 carrying the facilitator's receipt.
   const receipt = c.res.headers.get('PAYMENT-RESPONSE');
   if (c.res.status === 200 && receipt) {
-    c.executionCtx.waitUntil(ownWallets(c.env).then((own) => countSale(c.env.BUNDLES, topic, receipt, own.join(','), new Date(), feeRead)));
+    // v3.3.1: a read your own receiving wallet paid for is yours too: it is no sale, so it refreshes and grows nothing.
+    c.executionCtx.waitUntil(ownWallets(c.env).then((own) => countSale(c.env.BUNDLES, topic, receipt, [c.env.PAY_TO, ...own].join(','), new Date(), feeRead)));
     c.executionCtx.waitUntil(register(c.env.BUNDLES, new URL(c.req.url).origin, mmnmOrigin(c.env)));
   }
 }

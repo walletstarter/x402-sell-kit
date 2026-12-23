@@ -274,7 +274,8 @@ the Worker does that part itself, on a tick once an hour:
    is paid by the buyer straight into the machine wallet**, at the same cost to them, so the next
    refresh is paid for without you. A topic's first sales are paid to you.
 
-The rules that keep it from costing you, none of them a setting you can loosen past these:
+The rules that keep it from costing you. One of them no setting can move: the 1 USDC wallet cap. The
+run and source limits are settings of yours, each with a ceiling (below):
 
 - **It never signs while the wallet holds more than 1 USDC**, and never signs more in a run than the
   wallet held when the run began. The most that key can ever lose is 1 USDC.
@@ -283,14 +284,25 @@ The rules that keep it from costing you, none of them a setting you can loosen p
   last build and those sales brought in at least what that build cost, plus whatever failed tries
   spent since. A topic nobody pays for stops costing anything after its first build. A first build
   that pays and fails three times is not tried again: rename the topic in `MACHINE_TOPICS` to start
-  over. A try that paid nothing (no route to call yet) is tried again at the next tick.
+  over. A try that paid nothing costs nothing and is not one of the three. When the routes list
+  answered and nothing in it could be called for the topic, it is tried again after six hours, and
+  meanwhile the next topic gets its turn (before v3.3.1 such a topic was asked for at every run, and
+  no topic after it was ever built). When the routes list gave no answer at all, the next run asks again.
+- **One run at a time** (v3.3.1). A run that is under way holds the machine, for ten minutes at most:
+  the hourly run or "Run once now" started meanwhile stands down and says so. Before, two runs could
+  write over each other's records and one topic could be paid for twice.
 - Before it signs anything in a run, it writes down that the run began. A run that dies half way
   (a seller that hangs, a platform limit) is counted against the topic as if it had spent the whole
   run limit, so it cannot quietly repeat every hour.
-- One run spends at most `MAX_RUN_USDC` (0.10) and one source costs at most `MAX_SOURCE_USDC` (0.02).
-- A refill is offered only for a sale of at most 0.05 USDC, and only while the chain says the wallet
-  would hold at most `REFILL_BELOW_USDC` (0.50, and never more) afterwards. If the balance cannot be
-  read, there is no refill and the sale is paid to you.
+- One run spends at most `MAX_RUN_USDC` and one source costs at most `MAX_SOURCE_USDC`. These two
+  are settings: 0.10 and 0.02 unless you change them in `wrangler.toml`, and you can raise them as
+  far as 1 USDC a run and 0.25 a source, no further. They are your choice, not a hard limit; the
+  wallet cap above is the hard one.
+- A refill is **offered** only for a sale of at most 0.05 USDC, and only while the chain says the
+  wallet would hold at most `REFILL_BELOW_USDC` (0.50, and never more) afterwards. If the balance
+  cannot be read, there is no refill and the sale is paid to you. A buyer who was already offered a
+  refill may pay it a little later: that payment is still accepted as long as the wallet would not
+  pass 1 USDC. So the wallet can end up above 0.50. The money is yours either way.
 - It calls only `GET` routes that need no inputs, pays only the recipient listed for that route, and
   never pays another sell kit, your own wallets or itself.
 - **It never writes over a bundle you uploaded yourself.** A machine topic needs a name of its own.
@@ -305,29 +317,42 @@ A machine that only refreshes what you named stays the size you made it. From v3
 it sells, and only on that:
 
 - **When.** A topic that sold at least 3 times since it last paid for a new one, for at least what one
-  run may spend (`MAX_RUN_USDC`, 0.10: five sales at 0.02, ten at 0.01), has earned one new topic.
+  run may spend (`MAX_RUN_USDC`: at 0.10, five sales at 0.02 or ten at 0.01), has earned one new topic.
+  Only sales made since the machine first built that topic count (v3.3.1): reads sold under its name
+  before that, or before an upgrade from v3.2, grow nothing. A read one of your own wallets paid for,
+  your receiving wallet included, is not a sale.
 - **What.** The machine reads the routes list for that topic's use (free, as always). Among the routes
-  it may call that no topic of this kit in that use takes yet, it finds the word in their paths whose
-  routes the directory reports the most payers for over the last 30 days: something agents already
-  pay for. (Those counts are what sellers' facilitators report: a hint, not proof.) Ties go to the
-  word more sellers share, then the one on more routes. The new topic is named after the use and the
-  word (`market-data-funding`) and asks for that word; a word found on one route only takes that
-  route's own name (`market-data-kalshi-scanner`). It is built in the same run from the same wallet,
-  under every limit above, and never takes a route another topic's words already take.
+  it may call that no topic of this kit in that use takes yet, it takes one word of their paths.
+  Sellers write their own paths and their facilitators report their own payer counts, so neither
+  decides alone (v3.3.1): first comes the word the most sellers share; then the word whose routes
+  report the most payers over 30 days, each route's count believed only up to three times the payers
+  makememoneynomistakes.ai has itself seen pay that seller (25 at most for a seller it has seen none
+  for); then the word on more routes. The topic is named after the use and that word
+  (`market-data-funding`). A word found on one route only may keep the word that follows it
+  (`market-data-open-interest`): two words at most, never a seller's phrase, never a pitch word
+  (`win`, `bonus`, `airdrop`). It asks for its word as a whole word (`gas` is in `/base-gas`, not in
+  `/pegasus`). It is built in the same run from the same wallet, under every limit above, and never
+  takes a route another topic's words already take, nor one of the first routes a topic of yours
+  with no words takes. When no two sellers share a word, one seller's word names the topic: look at
+  what it added, and remove what you do not want.
 - **How fast.** It looks at most once a day, and the next addition waits until the last one has sold
   (or for two weeks). So it grows as fast as buyers confirm it, and stops when they do not.
 - **How far.** Three additions unless you say otherwise: the setup page's section 5 takes any number
   from 0 (off) to 12, and `GROW_MAX_TOPICS` in `wrangler.toml` is the same setting for a terminal kit.
+  There, a value that is not a whole number (`"off"`, `"-1"`) means 0, never the default (v3.3.1).
   Twenty topics in all, yours and its own.
 - **Yours to undo.** The setup page lists what it added, with the topic whose sales paid for it, and
-  a Remove button: the machine forgets that topic, never adds it or anything with its word again, and
-  its bundle goes off sale.
+  a Remove button: the machine forgets that topic, does not add it or anything with its word again
+  (it keeps the last 40 removed names and the last 60 words), and its bundle goes off sale. While a
+  run is under way, Remove asks you to press again in a minute.
 - **Listing.** A topic it added reaches the x402 Bazaar like any other, after its first sale: pay that
   one read from your second wallet (step 5), or wait for a buyer who found it in your kit's own list.
   The machine never pays for its own listing.
 
-An added topic costs what any first build costs (at most one run, from what is in the wallet, which
-sales refill) and is refreshed only after its own sales covered its build. One that never sells costs
+An added topic gets one build that pays, within the run limit, from what is in the wallet (which
+sales refill). If that build pays and gives nothing to sell, the machine drops the topic, never adds
+it again, and the next one waits for new sales (v3.3.1; before, it could be tried three times). Once
+built, it is refreshed only after its own sales covered its build. One that never sells costs
 nothing more. Nothing here promises that a new topic sells: it resells answers agents already pay
 the seller for, and whether they pay you for them is up to them.
 
@@ -379,7 +404,8 @@ plenty; it needs no ETH), set `MACHINE_TOPICS` in `wrangler.toml` (for example
 `"x402-market-pulse:market_data:pulse|trending"`: the topic, the use, and optionally words a
 route's path must contain one of) and `npx wrangler deploy`. A `MACHINE_KEY` secret wins over a
 wallet made on the setup page. `GET /machine` on your Worker shows
-what it holds, what it spent, what it was refilled and why it did or did not build each topic.
+what it holds, what it spent, what it was refilled, each topic's last build and last try, the last
+run's note, and whether a run is under way.
 
 What to know before you rely on it:
 
@@ -403,6 +429,29 @@ What to know before you rely on it:
 - The answers it sells are passed on as received from the sellers it paid. Selling them on is your
   call and your responsibility, exactly as with a bundle you upload yourself.
 - Nothing here promises a sale. A machine nobody pays simply stops after its first build.
+
+## What changed in v3.3.1 (2026-12-22)
+
+Fixes from an independent check of v3.3. No new setting, and nothing to do after you deploy it.
+
+- **A topic with nothing to call no longer holds up the rest.** It waits six hours like any try, and
+  the next topic gets its turn. (Since v3.0 it was asked for at every run and nothing after it was built.)
+- **One run at a time.** A run under way holds the machine for up to ten minutes, so two runs cannot
+  write over each other's records and pay for one topic twice.
+- **Growing counts only new sales:** those made since the machine first built the topic. A kit
+  upgraded from v3.2 starts that count at what it has sold so far. Reads your own receiving wallet
+  paid for are no longer counted as sales at all.
+- **A seller cannot steer what is added:** the word the most sellers share comes first, a seller's
+  reported payers are believed only as far as the origin's own count backs them, and a topic's name
+  is one word of a path (two at most), never a phrase or a pitch.
+- **An addition gets one paid build,** not three; one that gives nothing to sell is dropped.
+- An addition never takes a route a topic of yours with no words takes, and asks for its word as a
+  whole word.
+- `GROW_MAX_TOPICS` set to anything but a whole number means 0, not 3. The setup page says "Coinbase
+  accepted it" only when Coinbase was asked. Remove waits for a run in progress.
+- This README said the run and source limits could not be loosened, that refills stop at 0.50 and
+  that an addition costs one run. The first two were wrong and are corrected in step 9; the third is
+  now true.
 
 ## What changed in v3.3 (2026-12-22)
 

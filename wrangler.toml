@@ -57,7 +57,8 @@ CORS_ORIGINS = "https://app.makememoneynomistakes.ai"
 # REFILL_BELOW_USDC = "0.50"
 # v3.3, grow when paid: how many topics the machine may add by itself, each only after one topic's
 # sales since it last grew brought in at least MAX_RUN_USDC in 3 sales or more (README, step 9).
-# 0 to 12; "0" = never. The number saved on the setup page wins over this one.
+# 0 to 12; "0" = never, and so is anything that is not a whole number ("off", "-1"). The number saved
+# on the setup page wins over this one.
 # GROW_MAX_TOPICS = "3"
 # (v3.2) MMNM_PAY and MMNM_CONTEXT do nothing any more: the machine never pays makememoneynomistakes.ai.
 
